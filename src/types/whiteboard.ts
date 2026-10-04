@@ -3,6 +3,7 @@ export type ToolType =
   | 'lasso'
   | 'pen' 
   | 'highlighter' 
+  | 'laser'
   | 'eraser' 
   | 'text' 
   | 'rectangle' 
@@ -21,6 +22,17 @@ export interface Point {
   y: number;
 }
 
+export interface LaserPoint {
+  x: number;
+  y: number;
+  timestamp: number;
+}
+
+export interface LaserTrail {
+  id: string;
+  points: LaserPoint[];
+}
+
 export interface BoundingBox {
   minX: number;
   minY: number;
@@ -35,7 +47,8 @@ export interface BaseElement {
   zIndex: number;
   opacity?: number;
   groupId?: string;
-  rotation?: number; // In degrees (-180 to 180 or 0 to 360, default 0)
+  rotation?: number; // In degrees (0 to 360, default 0)
+  groupRotation?: number; // Shared rotation angle when part of a group or multi-selection
 }
 
 export interface StrokeElement extends BaseElement {

@@ -319,24 +319,120 @@ export function moveElement(element: WhiteboardElement, dx: number, dy: number):
   }
 }
 
+export function normalizeAngle(angleDeg: number): number {
+  let normalized = Math.round(angleDeg % 360);
+  if (normalized < 0) normalized += 360;
+  return normalized;
+}
+
+export function rotateElementAroundPoint(
+  element: WhiteboardElement,
+  pivot: Point,
+  angleDeltaDeg: number,
+  newGroupRotation?: number
+): WhiteboardElement {
+  const currentCenter = getElementCenter(element);
+  const newCenter = rotatePoint(currentCenter, pivot, angleDeltaDeg);
+  const dx = newCenter.x - currentCenter.x;
+  const dy = newCenter.y - currentCenter.y;
+  const moved = moveElement(element, dx, dy);
+  const newRot = normalizeAngle((element.rotation || 0) + angleDeltaDeg);
+  return {
+    ...moved,
+    rotation: newRot,
+    ...(newGroupRotation !== undefined ? { groupRotation: newGroupRotation } : {}),
+  };
+}
+
+export function getSelectionFrame(
+  elements: WhiteboardElement[]
+): { box: BoundingBox; rotation: number } | null {
+  if (elements.length === 0) return null;
+  if (elements.length === 1) {
+    const el = elements[0];
+    return {
+      box: getElementBoundingBox(el, false),
+      rotation: el.rotation || 0,
+    };
+  }
+
+  const firstGroupRot = elements[0].groupRotation;
+  const hasSharedGroupRot =
+    firstGroupRot !== undefined &&
+    elements.every((el) => Math.abs((el.groupRotation || 0) - firstGroupRot) < 0.01);
+  const rotation = hasSharedGroupRot ? normalizeAngle(firstGroupRot || 0) : 0;
+
+  if (rotation === 0) {
+    const box = getCombinedBoundingBox(elements, true);
+    return box ? { box, rotation: 0 } : null;
+  }
+
+  const origin: Point = { x: 0, y: 0 };
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+
+  for (const el of elements) {
+    const unrotatedEl = rotateElementAroundPoint(el, origin, -rotation);
+    const box = getElementBoundingBox(unrotatedEl, true);
+    if (box.minX < minX) minX = box.minX;
+    if (box.minY < minY) minY = box.minY;
+    if (box.maxX > maxX) maxX = box.maxX;
+    if (box.maxY > maxY) maxY = box.maxY;
+  }
+
+  if (minX === Infinity) return null;
+
+  const width = maxX - minX;
+  const height = maxY - minY;
+  const unrotCenter: Point = {
+    x: minX + width / 2,
+    y: minY + height / 2,
+  };
+  const worldCenter = rotatePoint(unrotCenter, origin, rotation);
+
+  return {
+    box: {
+      minX: worldCenter.x - width / 2,
+      minY: worldCenter.y - height / 2,
+      maxX: worldCenter.x + width / 2,
+      maxY: worldCenter.y + height / 2,
+      width,
+      height,
+    },
+    rotation,
+  };
+}
+
 export function resizeElement(
   element: WhiteboardElement,
   origBox: BoundingBox,
   handle: ResizeHandle,
-  mouseDelta: Point
+  mouseDelta: Point,
+  frameRotation: number = 0
 ): WhiteboardElement {
   const { minX, minY, maxX, maxY, width: origW, height: origH } = origBox;
   if (origW <= 0 || origH <= 0) return element;
+
+  const origCenter: Point = {
+    x: minX + origW / 2,
+    y: minY + origH / 2,
+  };
+
+  const localDelta = frameRotation
+    ? rotatePoint(mouseDelta, { x: 0, y: 0 }, -frameRotation)
+    : mouseDelta;
 
   let newMinX = minX;
   let newMinY = minY;
   let newMaxX = maxX;
   let newMaxY = maxY;
 
-  if (handle.includes('w')) newMinX += mouseDelta.x;
-  if (handle.includes('e')) newMaxX += mouseDelta.x;
-  if (handle.includes('n')) newMinY += mouseDelta.y;
-  if (handle.includes('s')) newMaxY += mouseDelta.y;
+  if (handle.includes('w')) newMinX += localDelta.x;
+  if (handle.includes('e')) newMaxX += localDelta.x;
+  if (handle.includes('n')) newMinY += localDelta.y;
+  if (handle.includes('s')) newMaxY += localDelta.y;
 
   // Prevent flipping / inversion to < 10px
   if (newMaxX - newMinX < 10) {
@@ -351,47 +447,61 @@ export function resizeElement(
   const scaleX = (newMaxX - newMinX) / origW;
   const scaleY = (newMaxY - newMinY) / origH;
 
-  switch (element.type) {
+  const unrotatedEl = frameRotation
+    ? rotateElementAroundPoint(element, origCenter, -frameRotation)
+    : element;
+
+  let scaledEl: WhiteboardElement;
+  switch (unrotatedEl.type) {
     case 'stroke': {
-      const newPoints = element.points.map((p) => ({
+      const newPoints = unrotatedEl.points.map((p) => ({
         x: newMinX + (p.x - minX) * scaleX,
         y: newMinY + (p.y - minY) * scaleY,
       }));
-      return {
-        ...element,
+      scaledEl = {
+        ...unrotatedEl,
         points: newPoints,
       };
+      break;
     }
     case 'text': {
-      const newFontSize = Math.max(12, Math.round(element.fontSize * Math.min(scaleX, scaleY)));
-      return {
-        ...element,
-        x: newMinX,
-        y: newMinY,
-        width: newMaxX - newMinX,
-        height: newMaxY - newMinY,
+      const newFontSize = Math.max(12, Math.round(unrotatedEl.fontSize * Math.min(scaleX, scaleY)));
+      scaledEl = {
+        ...unrotatedEl,
+        x: newMinX + (unrotatedEl.x - minX) * scaleX,
+        y: newMinY + (unrotatedEl.y - minY) * scaleY,
+        width: Math.max(10, unrotatedEl.width * scaleX),
+        height: Math.max(10, unrotatedEl.height * scaleY),
         fontSize: newFontSize,
       };
+      break;
     }
     case 'shape': {
-      return {
-        ...element,
-        x: newMinX,
-        y: newMinY,
-        width: newMaxX - newMinX,
-        height: newMaxY - newMinY,
+      scaledEl = {
+        ...unrotatedEl,
+        x: newMinX + (unrotatedEl.x - minX) * scaleX,
+        y: newMinY + (unrotatedEl.y - minY) * scaleY,
+        width: unrotatedEl.width * scaleX,
+        height: unrotatedEl.height * scaleY,
       };
+      break;
     }
     case 'note': {
-      return {
-        ...element,
-        x: newMinX,
-        y: newMinY,
-        width: newMaxX - newMinX,
-        height: newMaxY - newMinY,
+      scaledEl = {
+        ...unrotatedEl,
+        x: newMinX + (unrotatedEl.x - minX) * scaleX,
+        y: newMinY + (unrotatedEl.y - minY) * scaleY,
+        width: Math.max(20, unrotatedEl.width * scaleX),
+        height: Math.max(20, unrotatedEl.height * scaleY),
       };
+      break;
     }
   }
+
+  if (frameRotation) {
+    return rotateElementAroundPoint(scaledEl, origCenter, frameRotation, element.groupRotation);
+  }
+  return scaledEl;
 }
 
 export function getHandlePositions(box: BoundingBox): Record<ResizeHandle, Point> {
@@ -475,21 +585,17 @@ export function getHandleAtPoint(
 }
 
 export function rotateElement(element: WhiteboardElement, angleDeltaDeg: number): WhiteboardElement {
-  const current = element.rotation || 0;
-  let newRot = Math.round((current + angleDeltaDeg) % 360);
-  if (newRot < 0) newRot += 360;
   return {
     ...element,
-    rotation: newRot,
+    rotation: normalizeAngle((element.rotation || 0) + angleDeltaDeg),
   };
 }
 
 export function setElementRotation(element: WhiteboardElement, angleDeg: number): WhiteboardElement {
-  let normalized = Math.round(angleDeg % 360);
-  if (normalized < 0) normalized += 360;
   return {
     ...element,
-    rotation: normalized,
+    rotation: normalizeAngle(angleDeg),
+    groupRotation: 0,
   };
 }
 

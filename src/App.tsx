@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import {
   BoundingBox,
+  LaserTrail,
   Point,
   ResizeHandle,
   ShapeType,
@@ -14,19 +15,20 @@ import {
   distance,
   generateId,
   getCombinedBoundingBox,
-  getElementBoundingBox,
   getHandleAtPoint,
+  getSelectionFrame,
   isElementInBox,
   isElementInLasso,
   isPointInElement,
   isPointInRotationHandle,
   moveElement,
+  normalizeAngle,
   resizeElement,
-  rotateElement,
+  rotateElementAroundPoint,
   screenToCanvas,
   setElementRotation,
 } from './utils/math';
-import { renderWhiteboard } from './utils/canvasRenderer';
+import { LASER_FADE_MS, renderWhiteboard } from './utils/canvasRenderer';
 import { useWhiteboardHistory } from './hooks/useWhiteboardHistory';
 import { TopHeader } from './components/TopHeader';
 import { Toolbar } from './components/Toolbar';
@@ -95,7 +97,18 @@ export default function App() {
   const [activeShape, setActiveShape] = useState<ToolType>('rectangle');
   const [isShapeMenuOpen, setIsShapeMenuOpen] = useState<boolean>(false);
   const [highlightedShapeIndex, setHighlightedShapeIndex] = useState<number>(0);
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [selectedIds, setSelectedIdsState] = useState<Set<string>>(new Set());
+  const selectedIdsRef = useRef<Set<string>>(selectedIds);
+  selectedIdsRef.current = selectedIds;
+
+  const setSelectedIds = useCallback((next: Set<string> | ((prev: Set<string>) => Set<string>)) => {
+    setSelectedIdsState((prev) => {
+      const resolved = typeof next === 'function' ? next(prev) : next;
+      selectedIdsRef.current = resolved;
+      return resolved;
+    });
+  }, []);
+
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [currentDraft, setCurrentDraft] = useState<WhiteboardElement | null>(null);
   const [selectionBox, setSelectionBox] = useState<BoundingBox | null>(null);
@@ -104,6 +117,9 @@ export default function App() {
   const [whatsNewOpen, setWhatsNewOpen] = useState<boolean>(false);
   const [alignmentGuides, setAlignmentGuides] = useState<AlignmentGuide[]>([]);
   const [lassoPoints, setLassoPoints] = useState<Point[] | null>(null);
+  const [laserTrails, setLaserTrails] = useState<LaserTrail[]>([]);
+  const [laserPointerPos, setLaserPointerPos] = useState<Point | null>(null);
+  const activeLaserTrailIdRef = useRef<string | null>(null);
 
   // Automatically show What's New modal once after every update
   useEffect(() => {
@@ -125,17 +141,19 @@ export default function App() {
   const key5IsPressedRef = useRef(false);
   const key5HeldLongEnoughRef = useRef(false);
   const interactionModeRef = useRef<
-    'none' | 'drawing' | 'moving' | 'resizing' | 'marquee' | 'panning' | 'erasing' | 'lasso' | 'rotating' | 'two-finger-gesture'
+    'none' | 'drawing' | 'moving' | 'resizing' | 'marquee' | 'panning' | 'erasing' | 'lasso' | 'rotating' | 'laser' | 'two-finger-gesture'
   >('none');
   const dragStartCanvasPosRef = useRef<Point>({ x: 0, y: 0 });
   const dragStartScreenPosRef = useRef<Point>({ x: 0, y: 0 });
   const activeResizeHandleRef = useRef<ResizeHandle | null>(null);
+  const initialResizeBoxRef = useRef<BoundingBox | null>(null);
+  const initialResizeRotationRef = useRef<number>(0);
   const initialElementsSnapshotRef = useRef<WhiteboardElement[]>([]);
   const hasMovedRef = useRef<boolean>(false);
   const erasedAnyRef = useRef<boolean>(false);
   const rotationCenterRef = useRef<Point>({ x: 0, y: 0 });
   const initialRotationAngleRef = useRef<number>(0);
-  const initialElementsRotationMapRef = useRef<Map<string, number>>(new Map());
+  const initialGroupRotationRef = useRef<number>(0);
 
   // Multi-touch tracking for phone & tablet gestures
   const activePointersRef = useRef<Map<number, Point>>(new Map());
@@ -144,26 +162,62 @@ export default function App() {
   const initialPinchViewportRef = useRef<Viewport>({ x: 0, y: 0, zoom: 1 });
   const touchGestureActiveRef = useRef<boolean>(false);
 
-  // Dynamic canvas sizing with high-DPI support
+  // Dynamic canvas sizing with high-DPI support and mobile visualViewport sync
   const [canvasDimensions, setCanvasDimensions] = useState({ width: window.innerWidth, height: window.innerHeight });
 
   useEffect(() => {
-    const handleResize = () => {
-      setCanvasDimensions({ width: window.innerWidth, height: window.innerHeight });
+    const updateDimensions = () => {
+      const canvas = canvasRef.current;
+      const rect = canvas?.parentElement?.getBoundingClientRect() || canvas?.getBoundingClientRect();
+      const width = rect && rect.width > 0 ? rect.width : window.innerWidth;
+      const height = rect && rect.height > 0 ? rect.height : window.innerHeight;
+      setCanvasDimensions((prev) =>
+        Math.abs(prev.width - width) < 0.5 && Math.abs(prev.height - height) < 0.5
+          ? prev
+          : { width, height }
+      );
     };
-    window.addEventListener('resize', handleResize);
-    return () => window.removeEventListener('resize', handleResize);
+
+    updateDimensions();
+    const observer = new ResizeObserver(updateDimensions);
+    if (canvasRef.current?.parentElement) {
+      observer.observe(canvasRef.current.parentElement);
+    }
+    window.addEventListener('resize', updateDimensions);
+    window.visualViewport?.addEventListener('resize', updateDimensions);
+    window.visualViewport?.addEventListener('scroll', updateDimensions);
+
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', updateDimensions);
+      window.visualViewport?.removeEventListener('resize', updateDimensions);
+      window.visualViewport?.removeEventListener('scroll', updateDimensions);
+    };
   }, []);
+
+  // Convert client (viewport) coordinates to exact canvas logical coordinates (fixes phone Y-offset)
+  const getScreenPointOnCanvas = useCallback(
+    (clientX: number, clientY: number): Point => {
+      const canvas = canvasRef.current;
+      if (!canvas) return { x: clientX, y: clientY };
+      const rect = canvas.getBoundingClientRect();
+      const scaleX = rect.width > 0 ? canvasDimensions.width / rect.width : 1;
+      const scaleY = rect.height > 0 ? canvasDimensions.height / rect.height : 1;
+      return {
+        x: (clientX - rect.left) * scaleX,
+        y: (clientY - rect.top) * scaleY,
+      };
+    },
+    [canvasDimensions.width, canvasDimensions.height]
+  );
 
   // Resize canvas buffer ONLY when dimensions change to avoid GPU buffer churn
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const dpr = window.devicePixelRatio || 1;
-    canvas.width = canvasDimensions.width * dpr;
-    canvas.height = canvasDimensions.height * dpr;
-    canvas.style.width = `${canvasDimensions.width}px`;
-    canvas.style.height = `${canvasDimensions.height}px`;
+    canvas.width = Math.max(1, Math.round(canvasDimensions.width * dpr));
+    canvas.height = Math.max(1, Math.round(canvasDimensions.height * dpr));
   }, [canvasDimensions]);
 
   // Redraw canvas with requestAnimationFrame batching for smooth 60fps rendering
@@ -176,9 +230,10 @@ export default function App() {
 
     let animId: number;
     animId = requestAnimationFrame(() => {
-      const dpr = window.devicePixelRatio || 1;
+      const scaleX = canvasDimensions.width > 0 ? canvas.width / canvasDimensions.width : 1;
+      const scaleY = canvasDimensions.height > 0 ? canvas.height / canvasDimensions.height : 1;
       ctx.save();
-      ctx.scale(dpr, dpr);
+      ctx.scale(scaleX, scaleY);
 
       renderWhiteboard(ctx, canvasDimensions.width, canvasDimensions.height, {
         elements,
@@ -192,6 +247,8 @@ export default function App() {
         alignmentGuides,
         lassoPoints,
         editingId: editingState?.id,
+        laserTrails,
+        laserPointerPos: currentTool === 'laser' ? laserPointerPos : null,
       });
 
       ctx.restore();
@@ -211,12 +268,49 @@ export default function App() {
     lassoPoints,
     editingState,
     canvasDimensions,
+    laserTrails,
+    laserPointerPos,
+    currentTool,
   ]);
+
+  // Continuous 60fps fade-out loop while laser trails are active on canvas
+  useEffect(() => {
+    if (laserTrails.length === 0) return;
+    let rafId: number;
+    const tick = () => {
+      const now = performance.now();
+      setLaserTrails((prev) => {
+        const next = prev
+          .map((trail) => ({
+            ...trail,
+            points: trail.points.filter((pt) => now - pt.timestamp < LASER_FADE_MS),
+          }))
+          .filter((trail) => trail.points.length >= 2 || activeLaserTrailIdRef.current === trail.id);
+        return next;
+      });
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [laserTrails.length > 0]);
 
   // Selected elements helper (memoized to prevent recalculations on every render)
   const selectedElements = useMemo(
     () => elements.filter((el) => selectedIds.has(el.id)),
     [elements, selectedIds]
+  );
+
+  const selectionFrame = useMemo(
+    () => getSelectionFrame(selectedElements),
+    [selectedElements]
+  );
+
+  const isSingleGroupSelected = useMemo(
+    () =>
+      selectedElements.length > 1 &&
+      Boolean(selectedElements[0].groupId) &&
+      selectedElements.every((e) => e.groupId === selectedElements[0].groupId),
+    [selectedElements]
   );
 
   const isSelectedText = useMemo(
@@ -271,6 +365,7 @@ export default function App() {
             if (!selectedIds.has(el.id)) return el;
             if (el.type === 'stroke') return { ...el, color: newColor };
             if (el.type === 'shape') return { ...el, strokeColor: newColor };
+            if (el.type === 'text') return { ...el, color: newColor };
             return el;
           });
           pushState(updated);
@@ -367,7 +462,7 @@ export default function App() {
     const newGroupId = `group-${generateId()}`;
     const updated = elements.map((el) => {
       if (selectedIds.has(el.id)) {
-        return { ...el, groupId: newGroupId };
+        return { ...el, groupId: newGroupId, groupRotation: 0 };
       }
       return el;
     });
@@ -379,7 +474,7 @@ export default function App() {
     if (selectedIds.size === 0) return;
     const updated = elements.map((el) => {
       if (selectedIds.has(el.id)) {
-        const { groupId: _, ...rest } = el;
+        const { groupId: _, groupRotation: __, ...rest } = el;
         return rest as WhiteboardElement;
       }
       return el;
@@ -393,7 +488,7 @@ export default function App() {
     const remaining = elements.filter((el) => !selectedIds.has(el.id));
     setSelectedIds(new Set());
     pushState(remaining);
-  }, [elements, selectedIds, pushState]);
+  }, [elements, selectedIds, pushState, setSelectedIds]);
 
   const duplicateSelectedElements = useCallback(() => {
     if (selectedIds.size === 0) return;
@@ -424,7 +519,7 @@ export default function App() {
     const updated = [...elements, ...duplicated];
     setSelectedIds(newSelected);
     pushState(updated);
-  }, [elements, selectedIds, pushState]);
+  }, [elements, selectedIds, pushState, setSelectedIds]);
 
   const bringToFront = useCallback(() => {
     if (selectedIds.size === 0) return;
@@ -439,59 +534,94 @@ export default function App() {
   }, [selectedIds, elements, pushState]);
 
   const handleRotateCW = useCallback(() => {
-    if (selectedIds.size === 0) return;
+    if (selectedElements.length === 0) return;
+    const frame = getSelectionFrame(selectedElements);
+    if (!frame) return;
+    const center: Point = {
+      x: frame.box.minX + frame.box.width / 2,
+      y: frame.box.minY + frame.box.height / 2,
+    };
+    const newGroupRot = normalizeAngle(frame.rotation + 90);
     const updated = elements.map((el) => {
       if (selectedIds.has(el.id)) {
-        return rotateElement(el, 90);
+        return rotateElementAroundPoint(el, center, 90, newGroupRot);
       }
       return el;
     });
     pushState(updated);
-  }, [elements, selectedIds, pushState]);
+  }, [elements, selectedElements, selectedIds, pushState]);
 
   const handleRotateCCW = useCallback(() => {
-    if (selectedIds.size === 0) return;
+    if (selectedElements.length === 0) return;
+    const frame = getSelectionFrame(selectedElements);
+    if (!frame) return;
+    const center: Point = {
+      x: frame.box.minX + frame.box.width / 2,
+      y: frame.box.minY + frame.box.height / 2,
+    };
+    const newGroupRot = normalizeAngle(frame.rotation - 90);
     const updated = elements.map((el) => {
       if (selectedIds.has(el.id)) {
-        return rotateElement(el, -90);
+        return rotateElementAroundPoint(el, center, -90, newGroupRot);
       }
       return el;
     });
     pushState(updated);
-  }, [elements, selectedIds, pushState]);
+  }, [elements, selectedElements, selectedIds, pushState]);
 
   const handleResetRotation = useCallback(() => {
-    if (selectedIds.size === 0) return;
+    if (selectedElements.length === 0) return;
+    const frame = getSelectionFrame(selectedElements);
+    if (!frame) return;
+    if (selectedElements.length === 1) {
+      const updated = elements.map((el) =>
+        selectedIds.has(el.id) ? setElementRotation(el, 0) : el
+      );
+      pushState(updated);
+      return;
+    }
+    const center: Point = {
+      x: frame.box.minX + frame.box.width / 2,
+      y: frame.box.minY + frame.box.height / 2,
+    };
+    const delta = -frame.rotation;
     const updated = elements.map((el) => {
       if (selectedIds.has(el.id)) {
+        if (delta !== 0) {
+          return rotateElementAroundPoint(el, center, delta, 0);
+        }
         return setElementRotation(el, 0);
       }
       return el;
     });
     pushState(updated);
-  }, [elements, selectedIds, pushState]);
+  }, [elements, selectedElements, selectedIds, pushState]);
 
   // Zoom by factor centered at specific screen coordinates
-  const zoomAtPoint = useCallback((factor: number, clientX: number, clientY: number) => {
-    setViewport((prev) => {
-      const newZoom = Math.min(4.0, Math.max(0.15, prev.zoom * factor));
-      if (Math.abs(newZoom - prev.zoom) < 0.0001) return prev;
+  const zoomAtPoint = useCallback(
+    (factor: number, clientX: number, clientY: number) => {
+      const screenPt = getScreenPointOnCanvas(clientX, clientY);
+      setViewport((prev) => {
+        const newZoom = Math.min(4.0, Math.max(0.15, prev.zoom * factor));
+        if (Math.abs(newZoom - prev.zoom) < 0.0001) return prev;
 
-      const mouseCanvas = screenToCanvas(clientX, clientY, prev);
-      const newX = clientX - mouseCanvas.x * newZoom;
-      const newY = clientY - mouseCanvas.y * newZoom;
+        const mouseCanvas = screenToCanvas(screenPt.x, screenPt.y, prev);
+        const newX = screenPt.x - mouseCanvas.x * newZoom;
+        const newY = screenPt.y - mouseCanvas.y * newZoom;
 
-      return { x: newX, y: newY, zoom: newZoom };
-    });
-  }, []);
+        return { x: newX, y: newY, zoom: newZoom };
+      });
+    },
+    [getScreenPointOnCanvas]
+  );
 
   const handleZoomIn = useCallback(() => {
-    zoomAtPoint(1.12, window.innerWidth / 2, window.innerHeight / 2);
-  }, [zoomAtPoint]);
+    zoomAtPoint(1.12, canvasDimensions.width / 2, canvasDimensions.height / 2);
+  }, [zoomAtPoint, canvasDimensions.width, canvasDimensions.height]);
 
   const handleZoomOut = useCallback(() => {
-    zoomAtPoint(1 / 1.12, window.innerWidth / 2, window.innerHeight / 2);
-  }, [zoomAtPoint]);
+    zoomAtPoint(1 / 1.12, canvasDimensions.width / 2, canvasDimensions.height / 2);
+  }, [zoomAtPoint, canvasDimensions.width, canvasDimensions.height]);
 
   // Attach native non-passive wheel and pinch gesture listeners to prevent browser page/UI zoom
   useEffect(() => {
@@ -658,8 +788,10 @@ export default function App() {
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (editingState) return; // Finish editing first
 
-    // Track active pointer positions
-    activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    const screenPt = getScreenPointOnCanvas(e.clientX, e.clientY);
+
+    // Track active pointer positions in canvas-relative screen coordinates
+    activePointersRef.current.set(e.pointerId, screenPt);
 
     // Multi-touch: 2 fingers -> enter 2-finger pinch-to-zoom & pan gesture mode
     if (activePointersRef.current.size >= 2) {
@@ -685,7 +817,7 @@ export default function App() {
       return;
     }
 
-    const canvasPoint = screenToCanvas(e.clientX, e.clientY, viewport);
+    const canvasPoint = screenToCanvas(screenPt.x, screenPt.y, viewport);
     const isTouch = e.pointerType === 'touch';
     const rotTol = isTouch ? 26 : 14;
     const handleTol = (isTouch ? 24 : 10) / viewport.zoom;
@@ -713,7 +845,7 @@ export default function App() {
 
     isPointerDownRef.current = true;
     dragStartCanvasPosRef.current = canvasPoint;
-    dragStartScreenPosRef.current = { x: e.clientX, y: e.clientY };
+    dragStartScreenPosRef.current = screenPt;
     initialElementsSnapshotRef.current = elements;
     hasMovedRef.current = false;
     erasedAnyRef.current = false;
@@ -728,6 +860,20 @@ export default function App() {
     if (currentTool === 'eraser') {
       interactionModeRef.current = 'erasing';
       eraseAtPoint(canvasPoint, isTouch);
+      return;
+    }
+
+    // 3b. Laser Pointer Tool
+    if (currentTool === 'laser') {
+      interactionModeRef.current = 'laser';
+      const trailId = generateId();
+      activeLaserTrailIdRef.current = trailId;
+      const now = performance.now();
+      setLaserPointerPos(canvasPoint);
+      setLaserTrails((prev) => [
+        ...prev,
+        { id: trailId, points: [{ x: canvasPoint.x, y: canvasPoint.y, timestamp: now }] },
+      ]);
       return;
     }
 
@@ -772,51 +918,40 @@ export default function App() {
     // 6. Select & Move Tool
     if (currentTool === 'select') {
       // A: Check if clicked a rotation handle or resize handle of current selection
-      if (selectedElements.length > 0) {
-        const isSingle = selectedElements.length === 1;
-        const singleEl = isSingle ? selectedElements[0] : null;
-        const rot = singleEl ? (singleEl.rotation || 0) : 0;
-        const baseBox = isSingle
-          ? getElementBoundingBox(singleEl!, false)
-          : getCombinedBoundingBox(selectedElements);
+      if (selectedElements.length > 0 && selectionFrame) {
+        const { box: baseBox, rotation: rot } = selectionFrame;
+        const pad = 6;
+        const selBox: BoundingBox = {
+          minX: baseBox.minX - pad,
+          minY: baseBox.minY - pad,
+          maxX: baseBox.maxX + pad,
+          maxY: baseBox.maxY + pad,
+          width: baseBox.width + pad * 2,
+          height: baseBox.height + pad * 2,
+        };
 
-        if (baseBox) {
-          const pad = 6;
-          const selBox: BoundingBox = {
-            minX: baseBox.minX - pad,
-            minY: baseBox.minY - pad,
-            maxX: baseBox.maxX + pad,
-            maxY: baseBox.maxY + pad,
-            width: baseBox.width + pad * 2,
-            height: baseBox.height + pad * 2,
-          };
-
-          // Check if clicked rotation knob (touch-tolerant)
-          if (isPointInRotationHandle(canvasPoint, selBox, viewport.zoom, rot, rotTol)) {
-            interactionModeRef.current = 'rotating';
-            const midX = selBox.minX + selBox.width / 2;
-            const midY = selBox.minY + selBox.height / 2;
-            rotationCenterRef.current = { x: midX, y: midY };
-            initialRotationAngleRef.current = Math.atan2(canvasPoint.y - midY, canvasPoint.x - midX);
-
-            const map = new Map<string, number>();
-            selectedElements.forEach((el) => {
-              map.set(el.id, el.rotation || 0);
-            });
-            initialElementsRotationMapRef.current = map;
-            if (canvasRef.current) {
-              canvasRef.current.style.cursor = 'grab';
-            }
-            return;
+        // Check if clicked rotation knob (touch-tolerant)
+        if (isPointInRotationHandle(canvasPoint, selBox, viewport.zoom, rot, rotTol)) {
+          interactionModeRef.current = 'rotating';
+          const midX = selBox.minX + selBox.width / 2;
+          const midY = selBox.minY + selBox.height / 2;
+          rotationCenterRef.current = { x: midX, y: midY };
+          initialRotationAngleRef.current = Math.atan2(canvasPoint.y - midY, canvasPoint.x - midX);
+          initialGroupRotationRef.current = rot;
+          if (canvasRef.current) {
+            canvasRef.current.style.cursor = 'grab';
           }
+          return;
+        }
 
-          // Check if clicked resize handle (touch-tolerant)
-          const handle = getHandleAtPoint(canvasPoint, selBox, handleTol, rot);
-          if (handle) {
-            interactionModeRef.current = 'resizing';
-            activeResizeHandleRef.current = handle;
-            return;
-          }
+        // Check if clicked resize handle (touch-tolerant)
+        const handle = getHandleAtPoint(canvasPoint, selBox, handleTol, rot);
+        if (handle) {
+          interactionModeRef.current = 'resizing';
+          activeResizeHandleRef.current = handle;
+          initialResizeBoxRef.current = baseBox;
+          initialResizeRotationRef.current = rot;
+          return;
         }
       }
 
@@ -896,8 +1031,10 @@ export default function App() {
 
   // Pointer Move
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const screenPt = getScreenPointOnCanvas(e.clientX, e.clientY);
+
     if (activePointersRef.current.has(e.pointerId)) {
-      activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      activePointersRef.current.set(e.pointerId, screenPt);
     }
 
     // Handle 2-finger touch pinch-to-zoom & pan on mobile/touchscreen
@@ -933,43 +1070,39 @@ export default function App() {
       return;
     }
 
-    const canvasPoint = screenToCanvas(e.clientX, e.clientY, viewport);
+    const canvasPoint = screenToCanvas(screenPt.x, screenPt.y, viewport);
+
+    if (currentTool === 'laser') {
+      setLaserPointerPos(canvasPoint);
+    }
 
     // If pointer NOT pressed, handle cursor & hover states
     if (!isPointerDownRef.current) {
       if (currentTool === 'select') {
         // Check handle & rotation hover if elements selected
-        if (selectedElements.length > 0) {
-          const isSingle = selectedElements.length === 1;
-          const singleEl = isSingle ? selectedElements[0] : null;
-          const rot = singleEl ? (singleEl.rotation || 0) : 0;
-          const baseBox = isSingle
-            ? getElementBoundingBox(singleEl!, false)
-            : getCombinedBoundingBox(selectedElements);
+        if (selectedElements.length > 0 && selectionFrame) {
+          const { box: baseBox, rotation: rot } = selectionFrame;
+          const pad = 6;
+          const selBox: BoundingBox = {
+            minX: baseBox.minX - pad,
+            minY: baseBox.minY - pad,
+            maxX: baseBox.maxX + pad,
+            maxY: baseBox.maxY + pad,
+            width: baseBox.width + pad * 2,
+            height: baseBox.height + pad * 2,
+          };
 
-          if (baseBox) {
-            const pad = 6;
-            const selBox: BoundingBox = {
-              minX: baseBox.minX - pad,
-              minY: baseBox.minY - pad,
-              maxX: baseBox.maxX + pad,
-              maxY: baseBox.maxY + pad,
-              width: baseBox.width + pad * 2,
-              height: baseBox.height + pad * 2,
-            };
+          // Check rotation handle hover
+          if (isPointInRotationHandle(canvasPoint, selBox, viewport.zoom, rot, 14)) {
+            e.currentTarget.style.cursor = 'grab';
+            return;
+          }
 
-            // Check rotation handle hover
-            if (isPointInRotationHandle(canvasPoint, selBox, viewport.zoom, rot, 14)) {
-              e.currentTarget.style.cursor = 'grab';
-              return;
-            }
-
-            // Check resize handles hover
-            const handle = getHandleAtPoint(canvasPoint, selBox, 10 / viewport.zoom, rot);
-            if (handle) {
-              e.currentTarget.style.cursor = `${handle}-resize`;
-              return;
-            }
+          // Check resize handles hover
+          const handle = getHandleAtPoint(canvasPoint, selBox, 10 / viewport.zoom, rot);
+          if (handle) {
+            e.currentTarget.style.cursor = `${handle}-resize`;
+            return;
           }
         }
 
@@ -998,9 +1131,9 @@ export default function App() {
 
     switch (interactionModeRef.current) {
       case 'panning': {
-        const dx = e.clientX - dragStartScreenPosRef.current.x;
-        const dy = e.clientY - dragStartScreenPosRef.current.y;
-        dragStartScreenPosRef.current = { x: e.clientX, y: e.clientY };
+        const dx = screenPt.x - dragStartScreenPosRef.current.x;
+        const dy = screenPt.y - dragStartScreenPosRef.current.y;
+        dragStartScreenPosRef.current = screenPt;
         setViewport((prev) => ({
           ...prev,
           x: prev.x + dx,
@@ -1011,6 +1144,23 @@ export default function App() {
 
       case 'erasing': {
         eraseAtPoint(canvasPoint, e.pointerType === 'touch');
+        break;
+      }
+
+      case 'laser': {
+        const trailId = activeLaserTrailIdRef.current;
+        if (!trailId) break;
+        const now = performance.now();
+        setLaserTrails((prev) =>
+          prev.map((trail) =>
+            trail.id === trailId
+              ? {
+                  ...trail,
+                  points: [...trail.points, { x: canvasPoint.x, y: canvasPoint.y, timestamp: now }],
+                }
+              : trail
+          )
+        );
         break;
       }
 
@@ -1043,8 +1193,9 @@ export default function App() {
         // Move all selected elements with smart alignment snapping
         const rawDx = canvasPoint.x - dragStartCanvasPosRef.current.x;
         const rawDy = canvasPoint.y - dragStartCanvasPosRef.current.y;
+        const activeSel = selectedIdsRef.current;
 
-        const selectedSnapshot = initialElementsSnapshotRef.current.filter((e) => selectedIds.has(e.id));
+        const selectedSnapshot = initialElementsSnapshotRef.current.filter((e) => activeSel.has(e.id));
         const snapThreshold = 6 / viewport.zoom;
         const { snappedDx, snappedDy, guides } = calculateAlignmentSnap(
           selectedSnapshot,
@@ -1058,7 +1209,7 @@ export default function App() {
 
         setElements(
           initialElementsSnapshotRef.current.map((el) => {
-            if (selectedIds.has(el.id)) {
+            if (activeSel.has(el.id)) {
               return moveElement(el, snappedDx, snappedDy);
             }
             return el;
@@ -1069,22 +1220,19 @@ export default function App() {
 
       case 'resizing': {
         const handle = activeResizeHandleRef.current;
-        if (!handle) break;
-
-        const origBox = getCombinedBoundingBox(
-          initialElementsSnapshotRef.current.filter((e) => selectedIds.has(e.id))
-        );
-        if (!origBox) break;
+        const origBox = initialResizeBoxRef.current;
+        const frameRot = initialResizeRotationRef.current;
+        if (!handle || !origBox) break;
 
         const delta = {
           x: canvasPoint.x - dragStartCanvasPosRef.current.x,
           y: canvasPoint.y - dragStartCanvasPosRef.current.y,
         };
 
-        // Resize each selected element relative to start snapshot
+        const activeSel = selectedIdsRef.current;
         const updated = initialElementsSnapshotRef.current.map((el) => {
-          if (!selectedIds.has(el.id)) return el;
-          return resizeElement(el, origBox, handle, delta);
+          if (!activeSel.has(el.id)) return el;
+          return resizeElement(el, origBox, handle, delta, frameRot);
         });
 
         setElements(updated);
@@ -1095,23 +1243,19 @@ export default function App() {
         const center = rotationCenterRef.current;
         const currentAngle = Math.atan2(canvasPoint.y - center.y, canvasPoint.x - center.x);
         const angleDeltaRad = currentAngle - initialRotationAngleRef.current;
-        const angleDeltaDeg = (angleDeltaRad * 180) / Math.PI;
+        const rawDeltaDeg = (angleDeltaRad * 180) / Math.PI;
 
-        const updated = elements.map((el) => {
-          if (selectedIds.has(el.id)) {
-            const startRot = initialElementsRotationMapRef.current.get(el.id) || 0;
-            let newRot = Math.round((startRot + angleDeltaDeg) % 360);
-            if (newRot < 0) newRot += 360;
+        let targetFrameRot = normalizeAngle(initialGroupRotationRef.current + rawDeltaDeg);
+        if (e.shiftKey) {
+          targetFrameRot = normalizeAngle(Math.round(targetFrameRot / 15) * 15);
+        }
 
-            // Shift key snaps to 15-degree increments
-            if (e.shiftKey) {
-              newRot = Math.round(newRot / 15) * 15;
-            }
+        const effectiveDeltaDeg = targetFrameRot - initialGroupRotationRef.current;
+        const activeSel = selectedIdsRef.current;
 
-            return {
-              ...el,
-              rotation: newRot,
-            };
+        const updated = initialElementsSnapshotRef.current.map((el) => {
+          if (activeSel.has(el.id)) {
+            return rotateElementAroundPoint(el, center, effectiveDeltaDeg, targetFrameRot);
           }
           return el;
         });
@@ -1193,6 +1337,10 @@ export default function App() {
     }
 
     isPointerDownRef.current = false;
+    activeLaserTrailIdRef.current = null;
+    if (e?.pointerType === 'touch') {
+      setLaserPointerPos(null);
+    }
     const mode = interactionModeRef.current;
     interactionModeRef.current = 'none';
     setSelectionBox(null);
@@ -1274,7 +1422,8 @@ export default function App() {
 
   // Double click on canvas: Edit text or sticky note, or create quick text
   const handleDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    const canvasPoint = screenToCanvas(e.clientX, e.clientY, viewport);
+    const screenPt = getScreenPointOnCanvas(e.clientX, e.clientY);
+    const canvasPoint = screenToCanvas(screenPt.x, screenPt.y, viewport);
     const sorted = [...elements].sort((a, b) => b.zIndex - a.zIndex);
 
     for (const el of sorted) {
@@ -1575,6 +1724,12 @@ export default function App() {
           e.preventDefault();
           setCurrentTool('pan');
           break;
+        case '9':
+        case 'k':
+          e.preventDefault();
+          setCurrentTool('laser');
+          setSelectedIds(new Set());
+          break;
         case 'e':
           setCurrentTool('eraser');
           break;
@@ -1686,9 +1841,18 @@ export default function App() {
     a.click();
   }, [elements]);
 
+  // Import from JSON file (memoized, supports Undo)
+  const handleImportJSON = useCallback(
+    (importedElements: WhiteboardElement[]) => {
+      setSelectedIds(new Set());
+      pushState(importedElements);
+    },
+    [pushState, setSelectedIds]
+  );
+
   const getCanvasCursor = () => {
     if (isSpacePressedRef.current || currentTool === 'pan') return 'grab';
-    if (currentTool === 'eraser') return 'crosshair';
+    if (currentTool === 'eraser' || currentTool === 'laser') return 'crosshair';
     if (currentTool === 'text') return 'text';
     if (currentTool === 'pen' || currentTool === 'highlighter' || currentTool === 'lasso') return 'crosshair';
     if (['rectangle', 'circle', 'line', 'arrow', 'note'].includes(currentTool)) return 'crosshair';
@@ -1718,6 +1882,7 @@ export default function App() {
         onOpenWhatsNew={() => setWhatsNewOpen(true)}
         onExportPNG={handleExportPNG}
         onExportJSON={handleExportJSON}
+        onImportJSON={handleImportJSON}
         elementsCount={elements.length}
         selectedCount={selectedIds.size}
       />
@@ -1743,12 +1908,12 @@ export default function App() {
         onDeselect={() => setSelectedIds(new Set())}
         onGroup={handleGroup}
         onUngroup={handleUngroup}
-        canGroup={selectedIds.size >= 2}
+        canGroup={selectedIds.size >= 2 && !isSingleGroupSelected}
         canUngroup={selectedElements.some((el) => Boolean(el.groupId))}
         onRotateCW={handleRotateCW}
         onRotateCCW={handleRotateCCW}
         onResetRotation={handleResetRotation}
-        currentRotation={selectedElements.length > 0 ? (selectedElements[0].rotation || 0) : 0}
+        currentRotation={selectionFrame ? selectionFrame.rotation : 0}
       />
 
       {/* 3. Main High-Performance Canvas */}
@@ -1758,6 +1923,7 @@ export default function App() {
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerUp}
+        onPointerLeave={() => setLaserPointerPos(null)}
         onDoubleClick={handleDoubleClick}
         style={{ cursor: getCanvasCursor() }}
         className="absolute inset-0 block touch-none"

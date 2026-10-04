@@ -1,4 +1,4 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import {
   Undo2,
   Redo2,
@@ -7,13 +7,15 @@ import {
   Grid,
   Download,
   Trash2,
-  HelpCircle,
   FileDown,
+  FileUp,
   Sparkles,
   Minus,
   Plus,
+  MoreVertical,
+  Keyboard,
 } from 'lucide-react';
-import { Viewport } from '../types/whiteboard';
+import { Viewport, WhiteboardElement } from '../types/whiteboard';
 
 interface TopHeaderProps {
   isDark: boolean;
@@ -33,6 +35,7 @@ interface TopHeaderProps {
   onOpenWhatsNew?: () => void;
   onExportPNG: () => void;
   onExportJSON: () => void;
+  onImportJSON: (elements: WhiteboardElement[]) => void;
   elementsCount: number;
   selectedCount: number;
 }
@@ -55,13 +58,30 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
   onOpenWhatsNew,
   onExportPNG,
   onExportJSON,
+  onImportJSON,
   elementsCount,
   selectedCount,
 }) => {
-  const [showExportMenu, setShowExportMenu] = useState(false);
+  const [showMoreMenu, setShowMoreMenu] = useState(false);
   const [showClearConfirm, setShowClearConfirm] = useState(false);
   const [activeTooltip, setActiveTooltip] = useState<string | null>(null);
   const tooltipTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    const handleOutsideClick = (e: PointerEvent) => {
+      if (
+        showMoreMenu &&
+        moreMenuRef.current &&
+        !moreMenuRef.current.contains(e.target as Node)
+      ) {
+        setShowMoreMenu(false);
+      }
+    };
+    document.addEventListener('pointerdown', handleOutsideClick);
+    return () => document.removeEventListener('pointerdown', handleOutsideClick);
+  }, [showMoreMenu]);
 
   const showTooltip = (name: string) => {
     if (tooltipTimerRef.current) clearTimeout(tooltipTimerRef.current);
@@ -83,8 +103,43 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
     }, 1800);
   };
 
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      if (!Array.isArray(parsed)) {
+        triggerClickTooltip('Invalid JSON format');
+        return;
+      }
+      const validElements = parsed.filter(
+        (item): item is WhiteboardElement =>
+          Boolean(item) &&
+          typeof item === 'object' &&
+          typeof item.id === 'string' &&
+          ['stroke', 'text', 'shape', 'note'].includes(item.type)
+      );
+      onImportJSON(validElements);
+      triggerClickTooltip(`Imported ${validElements.length} ${validElements.length === 1 ? 'item' : 'items'}`);
+    } catch {
+      triggerClickTooltip('Failed to import JSON file');
+    } finally {
+      e.target.value = '';
+    }
+  };
+
   return (
     <header className="absolute top-2 sm:top-3 left-2 sm:left-3 right-2 sm:right-3 z-30 pointer-events-none flex items-center justify-between">
+      {/* Hidden File Input for Import JSON */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept=".json,application/json"
+        onChange={handleFileChange}
+        className="hidden"
+      />
+
       {/* Tooltip Badge on hover & click/touch */}
       {activeTooltip && (
         <div className="absolute top-12 sm:top-14 left-1/2 -translate-x-1/2 pointer-events-none z-50 whitespace-nowrap bg-slate-900/90 dark:bg-zinc-800/95 text-white text-[11px] sm:text-xs font-medium px-2.5 py-1 rounded-full shadow-lg backdrop-blur-md border border-white/10 animate-in fade-in zoom-in-95 duration-150">
@@ -162,7 +217,7 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
         </div>
       </div>
 
-      {/* Right zone: View, Theme, Export, Clear, Settings */}
+      {/* Right zone: View, Theme, Clear, and More (3-dots) menu */}
       <div className="pointer-events-auto flex items-center gap-1 sm:gap-1.5 p-1 sm:p-1.5 rounded-xl backdrop-blur-md transition-colors shadow-sm border border-slate-200/70 bg-white/90 dark:border-zinc-800/80 dark:bg-zinc-900/90 text-slate-800 dark:text-zinc-100">
         {/* Zoom controls with discrete step buttons and reset */}
         <div className="flex items-center gap-0.5">
@@ -238,52 +293,6 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
           {isDark ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4 text-slate-600" />}
         </button>
 
-        {/* Export Dropdown */}
-        <div className="relative">
-          <button
-            onClick={() => {
-              setShowExportMenu(!showExportMenu);
-              triggerClickTooltip('Export Options');
-            }}
-            onMouseEnter={() => showTooltip('Export whiteboard')}
-            onMouseLeave={hideTooltip}
-            title="Export whiteboard"
-            className="p-1 sm:p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-zinc-800 text-slate-600 dark:text-zinc-300 transition-colors flex items-center gap-1"
-          >
-            <Download className="w-4 h-4" />
-          </button>
-
-          {showExportMenu && (
-            <div
-              className="absolute right-0 mt-2 w-44 rounded-xl shadow-lg border border-slate-200 bg-white py-1 text-xs dark:border-zinc-800 dark:bg-zinc-900 text-slate-700 dark:text-zinc-200 z-50 animate-in fade-in slide-in-from-top-1"
-              onMouseLeave={() => setShowExportMenu(false)}
-            >
-              <button
-                onClick={() => {
-                  onExportPNG();
-                  setShowExportMenu(false);
-                  triggerClickTooltip('Exported PNG');
-                }}
-                className="w-full text-left px-3 py-2 hover:bg-slate-100 dark:hover:bg-zinc-800 flex items-center gap-2"
-              >
-                <Download className="w-3.5 h-3.5 text-indigo-500" />
-                <span>Export as PNG image</span>
-              </button>
-              <button
-                onClick={() => {
-                  onExportJSON();
-                  setShowExportMenu(false);
-                  triggerClickTooltip('Saved .json file');
-                }}
-                className="w-full text-left px-3 py-2 hover:bg-slate-100 dark:hover:bg-zinc-800 flex items-center gap-2"
-              >
-                <FileDown className="w-3.5 h-3.5 text-emerald-500" />
-                <span>Save Board file (.json)</span>
-              </button>
-            </div>
-          )}
-        </div>
-
         {/* Clear Canvas */}
         <div className="relative">
           {showClearConfirm ? (
@@ -322,36 +331,91 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
           )}
         </div>
 
-        {/* What's New button */}
-        {onOpenWhatsNew && (
+        {/* 3-Dots Dropdown Menu (Import, Export, What's New, Keyboard Shortcuts) */}
+        <div ref={moreMenuRef} className="relative">
           <button
             onClick={() => {
-              onOpenWhatsNew();
-              triggerClickTooltip("What's New");
+              setShowMoreMenu((prev) => !prev);
             }}
-            onMouseEnter={() => showTooltip("What's New")}
+            onMouseEnter={() => showTooltip('More Options')}
             onMouseLeave={hideTooltip}
-            title="What's New in this version"
-            className="p-1 sm:p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-zinc-800 text-indigo-600 dark:text-indigo-400 transition-colors"
+            title="More Options"
+            className={`p-1 sm:p-1.5 rounded-lg transition-colors flex items-center justify-center ${
+              showMoreMenu
+                ? 'bg-slate-100 dark:bg-zinc-800 text-indigo-600 dark:text-indigo-400'
+                : 'hover:bg-slate-100 dark:hover:bg-zinc-800 text-slate-600 dark:text-zinc-300'
+            }`}
           >
-            <Sparkles className="w-4 h-4" />
+            <MoreVertical className="w-4 h-4" />
           </button>
-        )}
 
-        {/* Shortcuts button */}
-        <button
-          onClick={() => {
-            onOpenShortcuts();
-            triggerClickTooltip('Keyboard Shortcuts (?)');
-          }}
-          onMouseEnter={() => showTooltip('Keyboard Shortcuts (?)')}
-          onMouseLeave={hideTooltip}
-          title="Keyboard Shortcuts (?)"
-          className="p-1 sm:p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-zinc-800 text-slate-500 dark:text-zinc-400 transition-colors"
-        >
-          <HelpCircle className="w-4 h-4" />
-        </button>
+          {showMoreMenu && (
+            <div className="absolute right-0 mt-2 w-52 rounded-xl shadow-xl border border-slate-200/80 bg-white/95 dark:border-zinc-800/90 dark:bg-zinc-900/95 backdrop-blur-md py-1.5 text-xs text-slate-700 dark:text-zinc-200 z-50 animate-in fade-in slide-in-from-top-1">
+              <button
+                onClick={() => {
+                  setShowMoreMenu(false);
+                  fileInputRef.current?.click();
+                }}
+                className="w-full text-left px-3 py-2 hover:bg-slate-100 dark:hover:bg-zinc-800 flex items-center gap-2.5 transition-colors"
+              >
+                <FileUp className="w-4 h-4 text-sky-500 shrink-0" />
+                <span className="font-medium">Import JSON</span>
+              </button>
+
+              <button
+                onClick={() => {
+                  onExportJSON();
+                  setShowMoreMenu(false);
+                  triggerClickTooltip('Exported JSON');
+                }}
+                className="w-full text-left px-3 py-2 hover:bg-slate-100 dark:hover:bg-zinc-800 flex items-center gap-2.5 transition-colors"
+              >
+                <FileDown className="w-4 h-4 text-emerald-500 shrink-0" />
+                <span className="font-medium">Export JSON</span>
+              </button>
+
+              <button
+                onClick={() => {
+                  onExportPNG();
+                  setShowMoreMenu(false);
+                  triggerClickTooltip('Exported PNG');
+                }}
+                className="w-full text-left px-3 py-2 hover:bg-slate-100 dark:hover:bg-zinc-800 flex items-center gap-2.5 transition-colors"
+              >
+                <Download className="w-4 h-4 text-indigo-500 shrink-0" />
+                <span className="font-medium">Export PNG</span>
+              </button>
+
+              <div className="my-1 h-px bg-slate-200/70 dark:bg-zinc-800" />
+
+              {onOpenWhatsNew && (
+                <button
+                  onClick={() => {
+                    onOpenWhatsNew();
+                    setShowMoreMenu(false);
+                  }}
+                  className="w-full text-left px-3 py-2 hover:bg-slate-100 dark:hover:bg-zinc-800 flex items-center gap-2.5 transition-colors"
+                >
+                  <Sparkles className="w-4 h-4 text-amber-500 shrink-0" />
+                  <span className="font-medium">What's New</span>
+                </button>
+              )}
+
+              <button
+                onClick={() => {
+                  onOpenShortcuts();
+                  setShowMoreMenu(false);
+                }}
+                className="w-full text-left px-3 py-2 hover:bg-slate-100 dark:hover:bg-zinc-800 flex items-center gap-2.5 transition-colors"
+              >
+                <Keyboard className="w-4 h-4 text-slate-500 dark:text-zinc-400 shrink-0" />
+                <span className="font-medium">Keyboard Shortcuts</span>
+              </button>
+            </div>
+          )}
+        </div>
       </div>
     </header>
   );
 };
+

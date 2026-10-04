@@ -1,8 +1,17 @@
 @import "tailwindcss";
 
-html, body {
+html, body, #root {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
   overscroll-behavior: none;
   touch-action: none;
+  position: fixed;
+  inset: 0;
+  -webkit-user-select: none;
+  user-select: none;
 }
 
 /* Subtle, in-bounds scrollbar for sticky notes */

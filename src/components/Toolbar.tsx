@@ -4,6 +4,7 @@ import {
   LassoSelect,
   Pen,
   Highlighter,
+  Wand2,
   Eraser,
   Square,
   Circle,
@@ -176,6 +177,25 @@ export const Toolbar: React.FC<ToolbarProps> = ({
       >
         <Highlighter className="w-4 h-4" />
         <span className="sr-only">Highlighter (4 / H)</span>
+      </button>
+
+      {/* 4b. Laser Pointer */}
+      <button
+        onClick={() => {
+          onSelectTool('laser');
+          triggerClickTooltip('Laser Pointer (9 / K)');
+        }}
+        onMouseEnter={() => showTooltip('Laser Pointer (9 / K)')}
+        onMouseLeave={hideTooltip}
+        title="Laser Pointer (9 / K) - Temporary glowing laser trail"
+        className={`relative flex items-center justify-center p-1.5 sm:p-2.5 rounded-xl shrink-0 transition-all ${
+          currentTool === 'laser'
+            ? 'bg-rose-600 text-white shadow-sm ring-2 ring-rose-500/30'
+            : 'hover:bg-white/40 dark:hover:bg-white/10 text-slate-700 dark:text-zinc-200'
+        }`}
+      >
+        <Wand2 className="w-4 h-4" />
+        <span className="sr-only">Laser Pointer (9 / K)</span>
       </button>
 
       {/* 5. Eraser Tool */}

@@ -22,6 +22,7 @@ import {
   RotateCcw,
   Group,
   Ungroup,
+  Wand2,
 } from 'lucide-react';
 import { StrokeStyle, ToolType, WhiteboardElement } from '../types/whiteboard';
 
@@ -188,6 +189,8 @@ export const PropertiesBar: React.FC<PropertiesBarProps> = ({
         return <Pen className="w-4 h-4" />;
       case 'highlighter':
         return <Highlighter className="w-4 h-4" />;
+      case 'laser':
+        return <Wand2 className="w-4 h-4 text-rose-500" />;
       case 'text':
         return <Type className="w-4 h-4" />;
       case 'rectangle':

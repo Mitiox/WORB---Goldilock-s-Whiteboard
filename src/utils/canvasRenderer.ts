@@ -1,12 +1,15 @@
 import {
   BoundingBox,
+  LaserTrail,
   Point,
   ResizeHandle,
   Viewport,
   WhiteboardElement,
 } from '../types/whiteboard';
-import { getCombinedBoundingBox, getElementBoundingBox, getHandlePositions, getElementCenter } from './math';
+import { getElementBoundingBox, getHandlePositions, getElementCenter, getSelectionFrame } from './math';
 import { AlignmentGuide } from './alignment';
+
+export const LASER_FADE_MS = 1200;
 
 export interface RenderOptions {
   elements: WhiteboardElement[];
@@ -20,6 +23,8 @@ export interface RenderOptions {
   alignmentGuides?: AlignmentGuide[];
   lassoPoints?: Point[] | null;
   editingId?: string | null;
+  laserTrails?: LaserTrail[];
+  laserPointerPos?: Point | null;
 }
 
 export function renderWhiteboard(
@@ -40,6 +45,8 @@ export function renderWhiteboard(
     alignmentGuides,
     lassoPoints,
     editingId,
+    laserTrails,
+    laserPointerPos,
   } = options;
 
   ctx.save();
@@ -67,6 +74,12 @@ export function renderWhiteboard(
   const viewMaxX = (width - viewport.x) / viewport.zoom + cullMargin;
   const viewMaxY = (height - viewport.y) / viewport.zoom + cullMargin;
 
+  const hoveredElement =
+    hoveredId && !selectedIds.has(hoveredId)
+      ? elements.find((e) => e.id === hoveredId) || null
+      : null;
+  const hoveredGroupId = hoveredElement?.groupId;
+
   // 4. Render all persistent elements sorted by zIndex
   const sortedElements = [...elements].sort((a, b) => a.zIndex - b.zIndex);
   for (const el of sortedElements) {
@@ -76,8 +89,8 @@ export function renderWhiteboard(
         continue;
       }
       if (el.type === 'note') {
-        // Render note card background and fold, but skip rendering text
-        renderNote(ctx, { ...el, text: '' }, isDark);
+        // Render note card background and fold (preserving rotation), but skip rendering text
+        renderElement(ctx, { ...el, text: '' }, isDark, false);
         continue;
       }
     }
@@ -93,8 +106,30 @@ export function renderWhiteboard(
       continue;
     }
 
-    const isHovered = hoveredId === el.id && !selectedIds.has(el.id);
+    const isHovered = !hoveredGroupId && hoveredId === el.id && !selectedIds.has(el.id);
     renderElement(ctx, el, isDark, isHovered);
+  }
+
+  // Render unified hover halo around an entire group if hovering a grouped element
+  if (hoveredGroupId) {
+    const groupElements = elements.filter((e) => e.groupId === hoveredGroupId);
+    const groupFrame = getSelectionFrame(groupElements);
+    if (groupFrame) {
+      const { box, rotation } = groupFrame;
+      const midX = box.minX + box.width / 2;
+      const midY = box.minY + box.height / 2;
+      ctx.save();
+      if (rotation) {
+        ctx.translate(midX, midY);
+        ctx.rotate((rotation * Math.PI) / 180);
+        ctx.translate(-midX, -midY);
+      }
+      ctx.strokeStyle = isDark ? 'rgba(99, 102, 241, 0.4)' : 'rgba(79, 70, 229, 0.35)';
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([4, 4]);
+      ctx.strokeRect(box.minX - 4, box.minY - 4, box.width + 8, box.height + 8);
+      ctx.restore();
+    }
   }
 
   // 5. Render active draft (while drawing pen, line, shape, etc.)
@@ -123,6 +158,11 @@ export function renderWhiteboard(
   // 9. Render Lasso Selection Polygon (if user is drawing lasso)
   if (lassoPoints && lassoPoints.length > 1) {
     drawLasso(ctx, lassoPoints, isDark, viewport.zoom);
+  }
+
+  // 10. Render Ephemeral Laser Pointer Trails & Active Dot
+  if ((laserTrails && laserTrails.length > 0) || laserPointerPos) {
+    drawLaser(ctx, laserTrails || [], laserPointerPos || null, viewport.zoom);
   }
 
   ctx.restore(); // Restore Viewport transform
@@ -450,16 +490,14 @@ function renderSelectionUI(
   isDark: boolean,
   zoom: number
 ) {
-  const isSingle = selectedElements.length === 1;
-  const singleElement = isSingle ? selectedElements[0] : null;
-  const rotationDeg = singleElement ? (singleElement.rotation || 0) : 0;
+  const frame = getSelectionFrame(selectedElements);
+  if (!frame) return;
+  const { box, rotation: rotationDeg } = frame;
 
-  // For a single element, use its local unrotated bounding box and rotate the frame
-  const box = isSingle
-    ? getElementBoundingBox(singleElement!, false)
-    : getCombinedBoundingBox(selectedElements);
-
-  if (!box) return;
+  const isSingleGroup =
+    selectedElements.length > 1 &&
+    Boolean(selectedElements[0].groupId) &&
+    selectedElements.every((el) => el.groupId === selectedElements[0].groupId);
 
   const accentColor = isDark ? '#60a5fa' : '#2563eb';
   const handleBg = isDark ? '#1e293b' : '#ffffff';
@@ -559,8 +597,8 @@ function renderSelectionUI(
     ctx.fillText(degText, badgeX + 4 / zoom, badgeY + badgeH / 2);
   }
 
-  // 4. Selection badge if multi-element
-  if (selectedElements.length > 1) {
+  // 4. Selection badge if ungrouped multi-element selection
+  if (selectedElements.length > 1 && !isSingleGroup) {
     const badgeText = `${selectedElements.length} items`;
     ctx.font = `600 ${Math.max(10, 11 / zoom)}px 'JetBrains Mono', monospace`;
     const textWidth = ctx.measureText(badgeText).width;
@@ -676,3 +714,80 @@ function drawLasso(
 
   ctx.restore();
 }
+
+function drawLaser(
+  ctx: CanvasRenderingContext2D,
+  trails: LaserTrail[],
+  pointerPos: Point | null,
+  zoom: number
+) {
+  const now = performance.now();
+  ctx.save();
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
+  for (const trail of trails) {
+    const pts = trail.points;
+    if (pts.length < 2) continue;
+
+    for (let i = 1; i < pts.length; i++) {
+      const p0 = pts[i - 1];
+      const p1 = pts[i];
+      const age = now - p1.timestamp;
+      if (age >= LASER_FADE_MS) continue;
+
+      const life = Math.max(0, 1 - age / LASER_FADE_MS);
+      const easedLife = life * life; // Smooth quadratic taper
+
+      // Outer red laser glow
+      ctx.beginPath();
+      ctx.moveTo(p0.x, p0.y);
+      ctx.lineTo(p1.x, p1.y);
+      ctx.strokeStyle = `rgba(244, 63, 94, ${easedLife * 0.45})`;
+      ctx.lineWidth = (10 * easedLife + 2) / zoom;
+      ctx.stroke();
+
+      // Mid vibrant crimson beam
+      ctx.beginPath();
+      ctx.moveTo(p0.x, p0.y);
+      ctx.lineTo(p1.x, p1.y);
+      ctx.strokeStyle = `rgba(239, 68, 68, ${easedLife * 0.95})`;
+      ctx.lineWidth = (4.5 * easedLife + 1) / zoom;
+      ctx.stroke();
+
+      // Inner white-hot laser core near head
+      if (easedLife > 0.35) {
+        ctx.beginPath();
+        ctx.moveTo(p0.x, p0.y);
+        ctx.lineTo(p1.x, p1.y);
+        ctx.strokeStyle = `rgba(255, 255, 255, ${(easedLife - 0.35) * 1.4})`;
+        ctx.lineWidth = (1.8 * easedLife) / zoom;
+        ctx.stroke();
+      }
+    }
+  }
+
+  // Draw glowing active laser pointer dot at tip
+  if (pointerPos) {
+    // Outer soft halo
+    ctx.beginPath();
+    ctx.arc(pointerPos.x, pointerPos.y, 9 / zoom, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(244, 63, 94, 0.32)';
+    ctx.fill();
+
+    // Red laser ring
+    ctx.beginPath();
+    ctx.arc(pointerPos.x, pointerPos.y, 4.5 / zoom, 0, Math.PI * 2);
+    ctx.fillStyle = '#ef4444';
+    ctx.fill();
+
+    // Bright white center core
+    ctx.beginPath();
+    ctx.arc(pointerPos.x, pointerPos.y, 2 / zoom, 0, Math.PI * 2);
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+  }
+
+  ctx.restore();
+}
+

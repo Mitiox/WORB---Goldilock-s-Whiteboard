@@ -24,6 +24,7 @@ export const KeyboardShortcutsModal: React.FC<KeyboardShortcutsModalProps> = ({
       { key: '6 / T', desc: 'Text tool (click canvas to type)' },
       { key: '7 / N', desc: 'Sticky Note (click canvas to drop note)' },
       { key: '8 / M', desc: 'Free Hand Pan (also Space + Drag)' },
+      { key: '9 / K', desc: 'Laser Pointer (temporary glowing trail)' },
       { key: 'E', desc: 'Eraser (brush over items to erase)' },
     ]},
     { group: 'Actions & Editing', items: [

@@ -6,7 +6,7 @@ import {
   ArrowDown,
 } from 'lucide-react';
 
-export const CURRENT_APP_VERSION = '2';
+export const CURRENT_APP_VERSION = '1.2.0';
 
 interface ReleaseUpdate {
   version: string;
@@ -32,10 +32,10 @@ export const WhatsNewModal: React.FC<WhatsNewModalProps> = ({
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
 
-  // Updates history: v1.3.0 stays, split updates after 1.3.0 into 3-4 releases
+  // Updates history starting from v1.0.0 using standard X.Y.Z semantic versioning
   const releases: ReleaseUpdate[] = [
     {
-      version: '1.3.0',
+      version: '1.0.0',
       date: 'Foundational Vector Tools',
       items: [
         {
@@ -57,7 +57,7 @@ export const WhatsNewModal: React.FC<WhatsNewModalProps> = ({
       ],
     },
     {
-      version: '1.3.1',
+      version: '1.0.1',
       date: 'Tool Selection & Placement',
       items: [
         {
@@ -75,7 +75,7 @@ export const WhatsNewModal: React.FC<WhatsNewModalProps> = ({
       ],
     },
     {
-      version: '1.3.2',
+      version: '1.0.2',
       date: 'Instant Typing & Canvas Controls',
       items: [
         {
@@ -93,7 +93,7 @@ export const WhatsNewModal: React.FC<WhatsNewModalProps> = ({
       ],
     },
     {
-      version: '1.3.3',
+      version: '1.0.3',
       date: 'Sticky Note Polish',
       items: [
         {
@@ -111,7 +111,7 @@ export const WhatsNewModal: React.FC<WhatsNewModalProps> = ({
       ],
     },
     {
-      version: '1.3.4',
+      version: '1.0.4',
       date: 'Feed Optimization',
       items: [
         {
@@ -124,12 +124,12 @@ export const WhatsNewModal: React.FC<WhatsNewModalProps> = ({
         },
         {
           feature: 'Complete Update History',
-          description: 'Organized chronological release timeline from v1.3.0 to present.',
+          description: 'Organized chronological release timeline from v1.0.0 to present.',
         },
       ],
     },
     {
-      version: '1.3.5',
+      version: '1.0.5',
       date: 'Element Rotation & Vector Branding',
       items: [
         {
@@ -147,9 +147,8 @@ export const WhatsNewModal: React.FC<WhatsNewModalProps> = ({
       ],
     },
     {
-      version: '2',
-      date: 'Latest Release (v2)',
-      isLatest: true,
+      version: '1.1.0',
+      date: 'Translucent UI & Touch Controls',
       items: [
         {
           feature: 'Translucent Tab',
@@ -162,6 +161,25 @@ export const WhatsNewModal: React.FC<WhatsNewModalProps> = ({
         {
           feature: 'Hover & Click Button Tooltips',
           description: 'Live tooltip badges on hover and click/tap across toolbar, shapes, and header buttons.',
+        },
+      ],
+    },
+    {
+      version: '1.2.0',
+      date: 'Latest Release',
+      isLatest: true,
+      items: [
+        {
+          feature: 'Unified Group Rotation & Resizing',
+          description: 'Grouped elements now rotate and resize together as a single rigid object around their shared center pivot.',
+        },
+        {
+          feature: 'Import JSON & 3-Dots Header Menu',
+          description: 'Restore saved .json board files anytime, with Import, Export, What\'s New, and Keyboard Shortcuts neatly organized in a 3-dots dropdown.',
+        },
+        {
+          feature: 'Phone Touch Drawing Precision',
+          description: 'Eliminated vertical Y-axis touch offset on mobile browsers so strokes draw directly underneath your finger.',
         },
       ],
     },
