@@ -6,7 +6,13 @@ import {
   Viewport,
   WhiteboardElement,
 } from '../types/whiteboard';
-import { getElementBoundingBox, getHandlePositions, getElementCenter, getSelectionFrame } from './math';
+import {
+  getElementBoundingBox,
+  getHandlePositions,
+  getElementCenter,
+  getSelectionFrame,
+  ROTATION_HANDLE_OFFSET,
+} from './math';
 import { AlignmentGuide } from './alignment';
 
 export const LASER_FADE_MS = 1200;
@@ -555,7 +561,7 @@ function renderSelectionUI(
   }
 
   // 3. Rotation Handle: connecting line from top-center + circular handle knob
-  const rotHandleY = selBox.minY - 24 / zoom;
+  const rotHandleY = selBox.minY - ROTATION_HANDLE_OFFSET / zoom;
   ctx.beginPath();
   ctx.strokeStyle = accentColor;
   ctx.lineWidth = 1.5 / zoom;

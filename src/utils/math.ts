@@ -410,7 +410,8 @@ export function resizeElement(
   origBox: BoundingBox,
   handle: ResizeHandle,
   mouseDelta: Point,
-  frameRotation: number = 0
+  frameRotation: number = 0,
+  isGroupResize: boolean = false
 ): WhiteboardElement {
   const { minX, minY, maxX, maxY, width: origW, height: origH } = origBox;
   if (origW <= 0 || origH <= 0) return element;
@@ -477,6 +478,82 @@ export function resizeElement(
       break;
     }
     case 'shape': {
+      if (unrotatedEl.shapeType === 'line' || unrotatedEl.shapeType === 'arrow') {
+        const length = Math.hypot(unrotatedEl.width, unrotatedEl.height);
+        if (length === 0) {
+          scaledEl = { ...unrotatedEl };
+          break;
+        }
+
+        if (!isGroupResize) {
+          const elMinX = Math.min(unrotatedEl.x, unrotatedEl.x + unrotatedEl.width);
+          const elMaxX = Math.max(unrotatedEl.x, unrotatedEl.x + unrotatedEl.width);
+          const elMinY = Math.min(unrotatedEl.y, unrotatedEl.y + unrotatedEl.height);
+          const elMaxY = Math.max(unrotatedEl.y, unrotatedEl.y + unrotatedEl.height);
+          const elW = elMaxX - elMinX;
+          const elH = elMaxY - elMinY;
+
+          const signX = handle.includes('e') ? 1 : handle.includes('w') ? -1 : 0;
+          const signY = handle.includes('s') ? 1 : handle.includes('n') ? -1 : 0;
+
+          let rawScale = 1;
+          if (signX !== 0 && signY !== 0) {
+            const denom = elW * elW + elH * elH;
+            rawScale = 1 + (signX * elW * localDelta.x + signY * elH * localDelta.y) / denom;
+          } else if (signX !== 0) {
+            rawScale = elW > 0 ? 1 + (signX * localDelta.x) / elW : 1;
+          } else if (signY !== 0) {
+            rawScale = elH > 0 ? 1 + (signY * localDelta.y) / elH : 1;
+          }
+
+          const minScale = Math.min(1, 10 / length);
+          const scale = Math.max(minScale, rawScale);
+
+          const anchorX =
+            signX === 1 ? elMinX : signX === -1 ? elMaxX : (elMinX + elMaxX) / 2;
+          const anchorY =
+            signY === 1 ? elMinY : signY === -1 ? elMaxY : (elMinY + elMaxY) / 2;
+
+          scaledEl = {
+            ...unrotatedEl,
+            x: anchorX + (unrotatedEl.x - anchorX) * scale,
+            y: anchorY + (unrotatedEl.y - anchorY) * scale,
+            width: unrotatedEl.width * scale,
+            height: unrotatedEl.height * scale,
+          };
+          break;
+        }
+
+        const dir = unrotatedEl.rotation
+          ? rotatePoint(
+              { x: unrotatedEl.width, y: unrotatedEl.height },
+              { x: 0, y: 0 },
+              unrotatedEl.rotation
+            )
+          : { x: unrotatedEl.width, y: unrotatedEl.height };
+        const dirLen = Math.hypot(dir.x, dir.y) || 1;
+        const ux = dir.x / dirLen;
+        const uy = dir.y / dirLen;
+        const minScale = Math.min(1, 10 / length);
+        const uniformScale = Math.max(minScale, Math.hypot(ux * scaleX, uy * scaleY));
+
+        const oldCenterX = unrotatedEl.x + unrotatedEl.width / 2;
+        const oldCenterY = unrotatedEl.y + unrotatedEl.height / 2;
+        const newCenterX = newMinX + (oldCenterX - minX) * scaleX;
+        const newCenterY = newMinY + (oldCenterY - minY) * scaleY;
+        const newWidth = unrotatedEl.width * uniformScale;
+        const newHeight = unrotatedEl.height * uniformScale;
+
+        scaledEl = {
+          ...unrotatedEl,
+          x: newCenterX - newWidth / 2,
+          y: newCenterY - newHeight / 2,
+          width: newWidth,
+          height: newHeight,
+        };
+        break;
+      }
+
       scaledEl = {
         ...unrotatedEl,
         x: newMinX + (unrotatedEl.x - minX) * scaleX,

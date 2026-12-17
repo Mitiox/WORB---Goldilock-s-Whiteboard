@@ -1230,9 +1230,10 @@ export default function App() {
         };
 
         const activeSel = selectedIdsRef.current;
+        const isGroupResize = activeSel.size > 1;
         const updated = initialElementsSnapshotRef.current.map((el) => {
           if (!activeSel.has(el.id)) return el;
-          return resizeElement(el, origBox, handle, delta, frameRot);
+          return resizeElement(el, origBox, handle, delta, frameRot, isGroupResize);
         });
 
         setElements(updated);
