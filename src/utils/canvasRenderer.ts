@@ -1,8 +1,11 @@
 import {
   BoundingBox,
+  CropBox,
+  ImageElement,
   LaserTrail,
   Point,
   ResizeHandle,
+  SplitMode,
   Viewport,
   WhiteboardElement,
 } from '../types/whiteboard';
@@ -14,8 +17,22 @@ import {
   ROTATION_HANDLE_OFFSET,
 } from './math';
 import { AlignmentGuide } from './alignment';
+import { getDecodedImage } from './imageManager';
 
 export const LASER_FADE_MS = 1200;
+
+export interface CropOverlayOptions {
+  elementId: string;
+  fullBox: CropBox;
+  cropBox: CropBox;
+  pivotCenter: Point;
+}
+
+export interface SplitOverlayOptions {
+  elementId: string;
+  mode: SplitMode;
+  ratio: number;
+}
 
 export interface RenderOptions {
   elements: WhiteboardElement[];
@@ -31,6 +48,8 @@ export interface RenderOptions {
   editingId?: string | null;
   laserTrails?: LaserTrail[];
   laserPointerPos?: Point | null;
+  cropOverlay?: CropOverlayOptions | null;
+  splitOverlay?: SplitOverlayOptions | null;
 }
 
 export function renderWhiteboard(
@@ -53,6 +72,8 @@ export function renderWhiteboard(
     editingId,
     laserTrails,
     laserPointerPos,
+    cropOverlay,
+    splitOverlay,
   } = options;
 
   ctx.save();
@@ -89,6 +110,9 @@ export function renderWhiteboard(
   // 4. Render all persistent elements sorted by zIndex
   const sortedElements = [...elements].sort((a, b) => a.zIndex - b.zIndex);
   for (const el of sortedElements) {
+    if (cropOverlay && el.id === cropOverlay.elementId) {
+      continue;
+    }
     if (editingId && el.id === editingId) {
       if (el.type === 'text') {
         // Skip rendering text on canvas while editing so it doesn't double-render
@@ -145,10 +169,30 @@ export function renderWhiteboard(
 
   // 6. Render Selection Outlines & Handles
   const selectedElements = elements.filter(
-    (el) => selectedIds.has(el.id) && el.id !== editingId
+    (el) =>
+      selectedIds.has(el.id) &&
+      el.id !== editingId &&
+      el.id !== cropOverlay?.elementId &&
+      el.id !== splitOverlay?.elementId
   );
   if (selectedElements.length > 0) {
     renderSelectionUI(ctx, selectedElements, isDark, viewport.zoom);
+  }
+
+  // 6b. Render Active Crop Mode Overlay
+  if (cropOverlay) {
+    const cropEl = elements.find((e): e is ImageElement => e.id === cropOverlay.elementId && e.type === 'image');
+    if (cropEl) {
+      drawCropOverlay(ctx, cropEl, cropOverlay, viewport.zoom, isDark);
+    }
+  }
+
+  // 6c. Render Active Split Mode Overlay
+  if (splitOverlay) {
+    const splitEl = elements.find((e): e is ImageElement => e.id === splitOverlay.elementId && e.type === 'image');
+    if (splitEl) {
+      drawSplitOverlay(ctx, splitEl, splitOverlay, viewport.zoom);
+    }
   }
 
   // 7. Render Drag Selection Marquee (if user is dragging a selection box)
@@ -270,6 +314,9 @@ function renderElement(
       break;
     case 'note':
       renderNote(ctx, el, isDark);
+      break;
+    case 'image':
+      renderImage(ctx, el, isDark);
       break;
   }
 
@@ -792,6 +839,226 @@ function drawLaser(
     ctx.arc(pointerPos.x, pointerPos.y, 2 / zoom, 0, Math.PI * 2);
     ctx.fillStyle = '#ffffff';
     ctx.fill();
+  }
+
+  ctx.restore();
+}
+
+function renderImage(
+  ctx: CanvasRenderingContext2D,
+  el: ImageElement,
+  isDark: boolean
+) {
+  const drawable = getDecodedImage(el.assetId);
+  if (!drawable) {
+    ctx.save();
+    ctx.fillStyle = isDark ? 'rgba(39, 39, 42, 0.7)' : 'rgba(226, 232, 240, 0.75)';
+    ctx.strokeStyle = isDark ? 'rgba(113, 113, 122, 0.45)' : 'rgba(148, 163, 184, 0.6)';
+    ctx.lineWidth = 1.5;
+    ctx.fillRect(el.x, el.y, el.width, el.height);
+    ctx.strokeRect(el.x, el.y, el.width, el.height);
+    ctx.restore();
+    return;
+  }
+
+  ctx.save();
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(
+    drawable,
+    el.cropX,
+    el.cropY,
+    el.cropWidth,
+    el.cropHeight,
+    el.x,
+    el.y,
+    el.width,
+    el.height
+  );
+  ctx.restore();
+}
+
+function drawCropOverlay(
+  ctx: CanvasRenderingContext2D,
+  el: ImageElement,
+  overlay: CropOverlayOptions,
+  zoom: number,
+  isDark: boolean
+) {
+  const drawable = getDecodedImage(el.assetId);
+  const { fullBox, cropBox, pivotCenter } = overlay;
+
+  ctx.save();
+  if (el.rotation) {
+    ctx.translate(pivotCenter.x, pivotCenter.y);
+    ctx.rotate((el.rotation * Math.PI) / 180);
+    ctx.translate(-pivotCenter.x, -pivotCenter.y);
+  }
+
+  // 1. Faintly show full uncropped image underneath
+  if (drawable) {
+    ctx.save();
+    ctx.globalAlpha = 0.35;
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(drawable, fullBox.x, fullBox.y, fullBox.width, fullBox.height);
+    ctx.restore();
+  } else {
+    ctx.fillStyle = isDark ? 'rgba(39, 39, 42, 0.4)' : 'rgba(226, 232, 240, 0.4)';
+    ctx.fillRect(fullBox.x, fullBox.y, fullBox.width, fullBox.height);
+  }
+
+  // 2. Dim outside crop region using even-odd fill
+  ctx.save();
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.48)';
+  ctx.beginPath();
+  ctx.rect(fullBox.x, fullBox.y, fullBox.width, fullBox.height);
+  ctx.rect(cropBox.x, cropBox.y, cropBox.width, cropBox.height);
+  ctx.fill('evenodd');
+  ctx.restore();
+
+  // 3. Crisp full-opacity cropped region
+  if (drawable) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(cropBox.x, cropBox.y, cropBox.width, cropBox.height);
+    ctx.clip();
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(drawable, fullBox.x, fullBox.y, fullBox.width, fullBox.height);
+    ctx.restore();
+  }
+
+  // 4. Rule-of-thirds grid inside crop window
+  ctx.save();
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.45)';
+  ctx.lineWidth = 1 / zoom;
+  for (let i = 1; i <= 2; i++) {
+    const gx = cropBox.x + (cropBox.width * i) / 3;
+    const gy = cropBox.y + (cropBox.height * i) / 3;
+    ctx.beginPath();
+    ctx.moveTo(gx, cropBox.y);
+    ctx.lineTo(gx, cropBox.y + cropBox.height);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(cropBox.x, gy);
+    ctx.lineTo(cropBox.x + cropBox.width, gy);
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  // 5. Crisp crop border & corner/edge handles
+  ctx.strokeStyle = '#ffffff';
+  ctx.lineWidth = 1.8 / zoom;
+  ctx.strokeRect(cropBox.x, cropBox.y, cropBox.width, cropBox.height);
+
+  const arm = Math.min(14 / zoom, cropBox.width / 3, cropBox.height / 3);
+  const strokeW = 3.5 / zoom;
+  ctx.strokeStyle = '#4f46e5';
+  ctx.lineWidth = strokeW;
+  ctx.lineCap = 'square';
+
+  const drawCorner = (cx: number, cy: number, sx: number, sy: number) => {
+    ctx.beginPath();
+    ctx.moveTo(cx + sx * arm, cy);
+    ctx.lineTo(cx, cy);
+    ctx.lineTo(cx, cy + sy * arm);
+    ctx.stroke();
+  };
+
+  drawCorner(cropBox.x, cropBox.y, 1, 1);
+  drawCorner(cropBox.x + cropBox.width, cropBox.y, -1, 1);
+  drawCorner(cropBox.x + cropBox.width, cropBox.y + cropBox.height, -1, -1);
+  drawCorner(cropBox.x, cropBox.y + cropBox.height, 1, -1);
+
+  // Side pill grips
+  const edgeLen = Math.min(16 / zoom, cropBox.width / 3, cropBox.height / 3);
+  const midX = cropBox.x + cropBox.width / 2;
+  const midY = cropBox.y + cropBox.height / 2;
+  ctx.strokeStyle = '#ffffff';
+  ctx.lineWidth = 3 / zoom;
+  ctx.lineCap = 'round';
+  const edgeLines: [number, number, number, number][] = [
+    [midX - edgeLen / 2, cropBox.y, midX + edgeLen / 2, cropBox.y],
+    [midX - edgeLen / 2, cropBox.y + cropBox.height, midX + edgeLen / 2, cropBox.y + cropBox.height],
+    [cropBox.x, midY - edgeLen / 2, cropBox.x, midY + edgeLen / 2],
+    [cropBox.x + cropBox.width, midY - edgeLen / 2, cropBox.x + cropBox.width, midY + edgeLen / 2],
+  ];
+  for (const [x1, y1, x2, y2] of edgeLines) {
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    ctx.lineTo(x2, y2);
+    ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
+function drawSplitOverlay(
+  ctx: CanvasRenderingContext2D,
+  el: ImageElement,
+  overlay: SplitOverlayOptions,
+  zoom: number
+) {
+  const center = getElementCenter(el);
+  ctx.save();
+  if (el.rotation) {
+    ctx.translate(center.x, center.y);
+    ctx.rotate((el.rotation * Math.PI) / 180);
+    ctx.translate(-center.x, -center.y);
+  }
+
+  // Outer selection outline
+  ctx.strokeStyle = '#4f46e5';
+  ctx.lineWidth = 1.8 / zoom;
+  ctx.strokeRect(el.x, el.y, el.width, el.height);
+
+  const drawCutLine = (x1: number, y1: number, x2: number, y2: number, showKnob: boolean) => {
+    // High-contrast backing line
+    ctx.save();
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)';
+    ctx.lineWidth = 3.5 / zoom;
+    ctx.setLineDash([7 / zoom, 5 / zoom]);
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    ctx.lineTo(x2, y2);
+    ctx.stroke();
+
+    ctx.strokeStyle = '#4f46e5';
+    ctx.lineWidth = 2 / zoom;
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    ctx.lineTo(x2, y2);
+    ctx.stroke();
+    ctx.restore();
+
+    if (showKnob) {
+      const mx = (x1 + x2) / 2;
+      const my = (y1 + y2) / 2;
+      const r = 7 / zoom;
+      ctx.save();
+      ctx.fillStyle = '#4f46e5';
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 2 / zoom;
+      ctx.beginPath();
+      ctx.arc(mx, my, r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+  };
+
+  if (overlay.mode === 'vertical') {
+    const cutX = el.x + el.width * overlay.ratio;
+    drawCutLine(cutX, el.y, cutX, el.y + el.height, true);
+  } else if (overlay.mode === 'horizontal') {
+    const cutY = el.y + el.height * overlay.ratio;
+    drawCutLine(el.x, cutY, el.x + el.width, cutY, true);
+  } else {
+    const cutX = el.x + el.width * 0.5;
+    const cutY = el.y + el.height * 0.5;
+    drawCutLine(cutX, el.y, cutX, el.y + el.height, false);
+    drawCutLine(el.x, cutY, el.x + el.width, cutY, false);
   }
 
   ctx.restore();

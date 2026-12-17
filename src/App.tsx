@@ -1,10 +1,13 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import {
   BoundingBox,
+  CropBox,
+  ImageElement,
   LaserTrail,
   Point,
   ResizeHandle,
   ShapeType,
+  SplitMode,
   StrokeElement,
   StrokeStyle,
   ToolType,
@@ -15,6 +18,7 @@ import {
   distance,
   generateId,
   getCombinedBoundingBox,
+  getElementCenter,
   getHandleAtPoint,
   getSelectionFrame,
   isElementInBox,
@@ -25,6 +29,7 @@ import {
   normalizeAngle,
   resizeElement,
   rotateElementAroundPoint,
+  rotatePoint,
   screenToCanvas,
   setElementRotation,
 } from './utils/math';
@@ -37,6 +42,27 @@ import { KeyboardShortcutsModal } from './components/KeyboardShortcutsModal';
 import { WhatsNewModal, CURRENT_APP_VERSION } from './components/WhatsNewModal';
 import { AlignmentGuide, calculateAlignmentSnap } from './utils/alignment';
 import { EditingState, InlineTextEditor } from './components/InlineTextEditor';
+import { ImageActionOverlay } from './components/ImageActionOverlay';
+import {
+  exportAssetsAsDataUrls,
+  processAndStoreImageFile,
+  pruneUnusedAssets,
+  subscribeAssetLoaded,
+} from './utils/imageManager';
+
+interface CropState {
+  elementId: string;
+  fullBox: CropBox;
+  cropBox: CropBox;
+  pivotCenter: Point;
+  rotation: number;
+}
+
+interface SplitState {
+  elementId: string;
+  mode: SplitMode;
+  ratio: number;
+}
 
 export default function App() {
   // Theme state
@@ -120,6 +146,40 @@ export default function App() {
   const [laserTrails, setLaserTrails] = useState<LaserTrail[]>([]);
   const [laserPointerPos, setLaserPointerPos] = useState<Point | null>(null);
   const activeLaserTrailIdRef = useRef<string | null>(null);
+  const [cropState, setCropState] = useState<CropState | null>(null);
+  const [splitState, setSplitState] = useState<SplitState | null>(null);
+  const [assetRenderTick, setAssetRenderTick] = useState<number>(0);
+  const [isDraggingFile, setIsDraggingFile] = useState<boolean>(false);
+  const [toastMessage, setToastMessage] = useState<{ text: string; tone: 'error' | 'info' } | null>(null);
+
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const toastTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const isHoveringImageToolbarRef = useRef<boolean>(false);
+  const hoverClearTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const cropHandleRef = useRef<ResizeHandle | 'move' | null>(null);
+  const initialCropBoxRef = useRef<CropBox | null>(null);
+
+  const showToast = useCallback((text: string, tone: 'error' | 'info' = 'info') => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    setToastMessage({ text, tone });
+    toastTimerRef.current = setTimeout(() => {
+      setToastMessage(null);
+    }, 3400);
+  }, []);
+
+  // Redraw canvas whenever an IndexedDB-cached image finishes decoding
+  useEffect(() => {
+    return subscribeAssetLoaded(() => {
+      setAssetRenderTick((t) => t + 1);
+    });
+  }, []);
+
+  // Clean up unused image assets when the board & undo/redo history are empty
+  useEffect(() => {
+    if (elements.length === 0 && !canUndo && !canRedo) {
+      pruneUnusedAssets(new Set());
+    }
+  }, [elements.length, canUndo, canRedo]);
 
   // Automatically show What's New modal once after every update
   useEffect(() => {
@@ -141,7 +201,7 @@ export default function App() {
   const key5IsPressedRef = useRef(false);
   const key5HeldLongEnoughRef = useRef(false);
   const interactionModeRef = useRef<
-    'none' | 'drawing' | 'moving' | 'resizing' | 'marquee' | 'panning' | 'erasing' | 'lasso' | 'rotating' | 'laser' | 'two-finger-gesture'
+    'none' | 'drawing' | 'moving' | 'resizing' | 'marquee' | 'panning' | 'erasing' | 'lasso' | 'rotating' | 'laser' | 'cropping' | 'splitting' | 'two-finger-gesture'
   >('none');
   const dragStartCanvasPosRef = useRef<Point>({ x: 0, y: 0 });
   const dragStartScreenPosRef = useRef<Point>({ x: 0, y: 0 });
@@ -249,6 +309,21 @@ export default function App() {
         editingId: editingState?.id,
         laserTrails,
         laserPointerPos: currentTool === 'laser' ? laserPointerPos : null,
+        cropOverlay: cropState
+          ? {
+              elementId: cropState.elementId,
+              fullBox: cropState.fullBox,
+              cropBox: cropState.cropBox,
+              pivotCenter: cropState.pivotCenter,
+            }
+          : null,
+        splitOverlay: splitState
+          ? {
+              elementId: splitState.elementId,
+              mode: splitState.mode,
+              ratio: splitState.ratio,
+            }
+          : null,
       });
 
       ctx.restore();
@@ -271,6 +346,9 @@ export default function App() {
     laserTrails,
     laserPointerPos,
     currentTool,
+    cropState,
+    splitState,
+    assetRenderTick,
   ]);
 
   // Continuous 60fps fade-out loop while laser trails are active on canvas
@@ -784,6 +862,343 @@ export default function App() {
     });
   };
 
+  // Add one or more image files efficiently (enforces 5 MB limit, downscales, caches bitmap)
+  const addImageFiles = useCallback(
+    async (files: FileList | File[], dropCanvasPoint?: Point) => {
+      const fileArray = Array.from(files).filter((f) => f.type.startsWith('image/'));
+      if (fileArray.length === 0) {
+        showToast('Please select a valid image file (PNG, JPG, WebP, GIF, or SVG).', 'error');
+        return;
+      }
+
+      const center =
+        dropCanvasPoint ||
+        screenToCanvas(canvasDimensions.width / 2, canvasDimensions.height / 2, viewport);
+
+      const newImages: ImageElement[] = [];
+      const newSelected = new Set<string>();
+      let errorMsg: string | null = null;
+
+      for (let i = 0; i < fileArray.length; i++) {
+        const file = fileArray[i];
+        try {
+          const { assetId, naturalWidth, naturalHeight } = await processAndStoreImageFile(file);
+
+          const maxDisplayW = Math.max(220, (canvasDimensions.width * 0.52) / viewport.zoom);
+          const maxDisplayH = Math.max(180, (canvasDimensions.height * 0.52) / viewport.zoom);
+          const fitRatio = Math.min(
+            1,
+            maxDisplayW / naturalWidth,
+            maxDisplayH / naturalHeight
+          );
+          const displayW = Math.max(48, Math.round(naturalWidth * fitRatio));
+          const displayH = Math.max(48, Math.round(naturalHeight * fitRatio));
+          const offset = i * 28;
+
+          const newEl: ImageElement = {
+            id: generateId(),
+            type: 'image',
+            assetId,
+            x: Math.round(center.x - displayW / 2 + offset),
+            y: Math.round(center.y - displayH / 2 + offset),
+            width: displayW,
+            height: displayH,
+            naturalWidth,
+            naturalHeight,
+            cropX: 0,
+            cropY: 0,
+            cropWidth: naturalWidth,
+            cropHeight: naturalHeight,
+            zIndex: Date.now() + i,
+          };
+          newImages.push(newEl);
+          newSelected.add(newEl.id);
+        } catch (err) {
+          errorMsg = err instanceof Error ? err.message : 'Failed to load image.';
+        }
+      }
+
+      if (newImages.length > 0) {
+        pushState([...elements, ...newImages]);
+        setSelectedIds(newSelected);
+        setCurrentTool('select');
+        setCropState(null);
+        setSplitState(null);
+      }
+
+      if (errorMsg) {
+        showToast(errorMsg, 'error');
+      }
+    },
+    [canvasDimensions.width, canvasDimensions.height, viewport, elements, pushState, setSelectedIds, showToast]
+  );
+
+  // Clipboard paste support for images (Ctrl+V)
+  useEffect(() => {
+    const handlePaste = (e: ClipboardEvent) => {
+      if (
+        document.activeElement instanceof HTMLInputElement ||
+        document.activeElement instanceof HTMLTextAreaElement
+      ) {
+        return;
+      }
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      const imageFiles: File[] = [];
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        if (item.kind === 'file' && item.type.startsWith('image/')) {
+          const f = item.getAsFile();
+          if (f) imageFiles.push(f);
+        }
+      }
+      if (imageFiles.length > 0) {
+        e.preventDefault();
+        void addImageFiles(imageFiles);
+      }
+    };
+    window.addEventListener('paste', handlePaste);
+    return () => window.removeEventListener('paste', handlePaste);
+  }, [addImageFiles]);
+
+  // Enter interactive Crop Mode for an image
+  const startCropMode = useCallback(
+    (imageId: string) => {
+      const target = elements.find((el): el is ImageElement => el.id === imageId && el.type === 'image');
+      if (!target) return;
+      const scaleX = target.width / Math.max(1, target.cropWidth);
+      const scaleY = target.height / Math.max(1, target.cropHeight);
+      const fullBox: CropBox = {
+        x: target.x - target.cropX * scaleX,
+        y: target.y - target.cropY * scaleY,
+        width: target.naturalWidth * scaleX,
+        height: target.naturalHeight * scaleY,
+      };
+      const cropBox: CropBox = {
+        x: target.x,
+        y: target.y,
+        width: target.width,
+        height: target.height,
+      };
+      setSplitState(null);
+      setSelectedIds(new Set([target.id]));
+      setCurrentTool('select');
+      setCropState({
+        elementId: target.id,
+        fullBox,
+        cropBox,
+        pivotCenter: getElementCenter(target),
+        rotation: target.rotation || 0,
+      });
+    },
+    [elements, setSelectedIds]
+  );
+
+  const resetCropBox = useCallback(() => {
+    setCropState((prev) => (prev ? { ...prev, cropBox: { ...prev.fullBox } } : null));
+  }, []);
+
+  const applyCrop = useCallback(() => {
+    if (!cropState) return;
+    const el = elements.find(
+      (item): item is ImageElement => item.id === cropState.elementId && item.type === 'image'
+    );
+    if (!el) {
+      setCropState(null);
+      return;
+    }
+
+    const { fullBox, cropBox, pivotCenter, rotation } = cropState;
+    const newCropX = Math.max(
+      0,
+      Math.min(el.naturalWidth - 4, Math.round(((cropBox.x - fullBox.x) / fullBox.width) * el.naturalWidth))
+    );
+    const newCropY = Math.max(
+      0,
+      Math.min(el.naturalHeight - 4, Math.round(((cropBox.y - fullBox.y) / fullBox.height) * el.naturalHeight))
+    );
+    const newCropW = Math.max(
+      4,
+      Math.min(el.naturalWidth - newCropX, Math.round((cropBox.width / fullBox.width) * el.naturalWidth))
+    );
+    const newCropH = Math.max(
+      4,
+      Math.min(el.naturalHeight - newCropY, Math.round((cropBox.height / fullBox.height) * el.naturalHeight))
+    );
+
+    const localNewCenter: Point = {
+      x: cropBox.x + cropBox.width / 2,
+      y: cropBox.y + cropBox.height / 2,
+    };
+    const worldNewCenter = rotation
+      ? rotatePoint(localNewCenter, pivotCenter, rotation)
+      : localNewCenter;
+
+    const updated = elements.map((item) => {
+      if (item.id !== el.id || item.type !== 'image') return item;
+      return {
+        ...item,
+        x: worldNewCenter.x - cropBox.width / 2,
+        y: worldNewCenter.y - cropBox.height / 2,
+        width: cropBox.width,
+        height: cropBox.height,
+        cropX: newCropX,
+        cropY: newCropY,
+        cropWidth: newCropW,
+        cropHeight: newCropH,
+      };
+    });
+
+    pushState(updated);
+    setSelectedIds(new Set([el.id]));
+    setCropState(null);
+  }, [cropState, elements, pushState, setSelectedIds]);
+
+  // Enter interactive Split Mode for an image
+  const startSplitMode = useCallback(
+    (imageId: string) => {
+      const target = elements.find((el): el is ImageElement => el.id === imageId && el.type === 'image');
+      if (!target) return;
+      setCropState(null);
+      setSelectedIds(new Set([target.id]));
+      setCurrentTool('select');
+      setSplitState({
+        elementId: target.id,
+        mode: 'vertical',
+        ratio: 0.5,
+      });
+    },
+    [elements, setSelectedIds]
+  );
+
+  const applySplit = useCallback(() => {
+    if (!splitState) return;
+    const el = elements.find(
+      (item): item is ImageElement => item.id === splitState.elementId && item.type === 'image'
+    );
+    if (!el) {
+      setSplitState(null);
+      return;
+    }
+
+    const origCenter = getElementCenter(el);
+    const rot = el.rotation || 0;
+    const gap = Math.min(14, Math.max(6, Math.min(el.width, el.height) * 0.05));
+    const ratio = Math.max(0.1, Math.min(0.9, splitState.ratio));
+    const baseZ = el.zIndex;
+
+    const makeSlice = (
+      lx: number,
+      ly: number,
+      lw: number,
+      lh: number,
+      cX: number,
+      cY: number,
+      cW: number,
+      cH: number,
+      order: number
+    ): ImageElement => {
+      const localCenter = { x: lx + lw / 2, y: ly + lh / 2 };
+      const worldCenter = rot ? rotatePoint(localCenter, origCenter, rot) : localCenter;
+      const { groupId: _, groupRotation: __, ...baseProps } = el;
+      return {
+        ...baseProps,
+        id: generateId(),
+        x: worldCenter.x - lw / 2,
+        y: worldCenter.y - lh / 2,
+        width: lw,
+        height: lh,
+        cropX: cX,
+        cropY: cY,
+        cropWidth: Math.max(2, cW),
+        cropHeight: Math.max(2, cH),
+        zIndex: baseZ + order * 0.01,
+      };
+    };
+
+    const slices: ImageElement[] = [];
+    if (splitState.mode === 'vertical') {
+      const leftW = el.width * ratio;
+      const rightW = el.width * (1 - ratio);
+      const leftCropW = Math.round(el.cropWidth * ratio);
+      const rightCropW = el.cropWidth - leftCropW;
+
+      slices.push(
+        makeSlice(
+          el.x - gap / 2,
+          el.y,
+          leftW,
+          el.height,
+          el.cropX,
+          el.cropY,
+          leftCropW,
+          el.cropHeight,
+          0
+        ),
+        makeSlice(
+          el.x + leftW + gap / 2,
+          el.y,
+          rightW,
+          el.height,
+          el.cropX + leftCropW,
+          el.cropY,
+          rightCropW,
+          el.cropHeight,
+          1
+        )
+      );
+    } else if (splitState.mode === 'horizontal') {
+      const topH = el.height * ratio;
+      const bottomH = el.height * (1 - ratio);
+      const topCropH = Math.round(el.cropHeight * ratio);
+      const bottomCropH = el.cropHeight - topCropH;
+
+      slices.push(
+        makeSlice(
+          el.x,
+          el.y - gap / 2,
+          el.width,
+          topH,
+          el.cropX,
+          el.cropY,
+          el.cropWidth,
+          topCropH,
+          0
+        ),
+        makeSlice(
+          el.x,
+          el.y + topH + gap / 2,
+          el.width,
+          bottomH,
+          el.cropX,
+          el.cropY + topCropH,
+          el.cropWidth,
+          bottomCropH,
+          1
+        )
+      );
+    } else {
+      const halfW = el.width * 0.5;
+      const halfH = el.height * 0.5;
+      const halfCropW = Math.round(el.cropWidth * 0.5);
+      const halfCropH = Math.round(el.cropHeight * 0.5);
+      const remCropW = el.cropWidth - halfCropW;
+      const remCropH = el.cropHeight - halfCropH;
+
+      slices.push(
+        makeSlice(el.x - gap / 2, el.y - gap / 2, halfW, halfH, el.cropX, el.cropY, halfCropW, halfCropH, 0),
+        makeSlice(el.x + halfW + gap / 2, el.y - gap / 2, halfW, halfH, el.cropX + halfCropW, el.cropY, remCropW, halfCropH, 1),
+        makeSlice(el.x - gap / 2, el.y + halfH + gap / 2, halfW, halfH, el.cropX, el.cropY + halfCropH, halfCropW, remCropH, 2),
+        makeSlice(el.x + halfW + gap / 2, el.y + halfH + gap / 2, halfW, halfH, el.cropX + halfCropW, el.cropY + halfCropH, remCropW, remCropH, 3)
+      );
+    }
+
+    const updated = elements.flatMap((item) => (item.id === el.id ? slices : [item]));
+    pushState(updated);
+    setSelectedIds(new Set(slices.map((s) => s.id)));
+    setSplitState(null);
+  }, [splitState, elements, pushState, setSelectedIds]);
+
   // Pointer Down
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (editingState) return; // Finish editing first
@@ -849,6 +1264,71 @@ export default function App() {
     initialElementsSnapshotRef.current = elements;
     hasMovedRef.current = false;
     erasedAnyRef.current = false;
+
+    // 0a. Active Crop Mode interaction
+    if (cropState) {
+      const localPt = cropState.rotation
+        ? rotatePoint(canvasPoint, cropState.pivotCenter, -cropState.rotation)
+        : canvasPoint;
+      const cb = cropState.cropBox;
+      const cbBox: BoundingBox = {
+        minX: cb.x,
+        minY: cb.y,
+        maxX: cb.x + cb.width,
+        maxY: cb.y + cb.height,
+        width: cb.width,
+        height: cb.height,
+      };
+      const cropHandle = getHandleAtPoint(localPt, cbBox, (isTouch ? 24 : 12) / viewport.zoom);
+      if (cropHandle) {
+        interactionModeRef.current = 'cropping';
+        cropHandleRef.current = cropHandle;
+        initialCropBoxRef.current = { ...cb };
+        return;
+      }
+      if (
+        localPt.x >= cb.x &&
+        localPt.x <= cb.x + cb.width &&
+        localPt.y >= cb.y &&
+        localPt.y <= cb.y + cb.height
+      ) {
+        interactionModeRef.current = 'cropping';
+        cropHandleRef.current = 'move';
+        initialCropBoxRef.current = { ...cb };
+        return;
+      }
+      return;
+    }
+
+    // 0b. Active Split Mode cut-line dragging
+    if (splitState) {
+      const splitEl = elements.find(
+        (el): el is ImageElement => el.id === splitState.elementId && el.type === 'image'
+      );
+      if (splitEl && splitState.mode !== 'grid') {
+        const localPt = splitEl.rotation
+          ? rotatePoint(canvasPoint, getElementCenter(splitEl), -splitEl.rotation)
+          : canvasPoint;
+        const hitPad = (isTouch ? 24 : 14) / viewport.zoom;
+        const insideImg =
+          localPt.x >= splitEl.x - hitPad &&
+          localPt.x <= splitEl.x + splitEl.width + hitPad &&
+          localPt.y >= splitEl.y - hitPad &&
+          localPt.y <= splitEl.y + splitEl.height + hitPad;
+        if (insideImg) {
+          interactionModeRef.current = 'splitting';
+          const nextRatio =
+            splitState.mode === 'vertical'
+              ? (localPt.x - splitEl.x) / Math.max(1, splitEl.width)
+              : (localPt.y - splitEl.y) / Math.max(1, splitEl.height);
+          setSplitState((prev) =>
+            prev ? { ...prev, ratio: Math.max(0.1, Math.min(0.9, nextRatio)) } : null
+          );
+          return;
+        }
+      }
+      return;
+    }
 
     // Check if middle click or spacebar held -> Pan mode
     if (e.button === 1 || isSpacePressedRef.current || currentTool === 'pan') {
@@ -1078,6 +1558,60 @@ export default function App() {
 
     // If pointer NOT pressed, handle cursor & hover states
     if (!isPointerDownRef.current) {
+      if (cropState) {
+        const localPt = cropState.rotation
+          ? rotatePoint(canvasPoint, cropState.pivotCenter, -cropState.rotation)
+          : canvasPoint;
+        const cb = cropState.cropBox;
+        const cbBox: BoundingBox = {
+          minX: cb.x,
+          minY: cb.y,
+          maxX: cb.x + cb.width,
+          maxY: cb.y + cb.height,
+          width: cb.width,
+          height: cb.height,
+        };
+        const ch = getHandleAtPoint(localPt, cbBox, 12 / viewport.zoom);
+        if (ch) {
+          e.currentTarget.style.cursor = `${ch}-resize`;
+          return;
+        }
+        if (
+          localPt.x >= cb.x &&
+          localPt.x <= cb.x + cb.width &&
+          localPt.y >= cb.y &&
+          localPt.y <= cb.y + cb.height
+        ) {
+          e.currentTarget.style.cursor = 'move';
+          return;
+        }
+        e.currentTarget.style.cursor = 'default';
+        return;
+      }
+
+      if (splitState) {
+        const splitEl = elements.find(
+          (el): el is ImageElement => el.id === splitState.elementId && el.type === 'image'
+        );
+        if (splitEl && splitState.mode !== 'grid') {
+          const localPt = splitEl.rotation
+            ? rotatePoint(canvasPoint, getElementCenter(splitEl), -splitEl.rotation)
+            : canvasPoint;
+          const insideImg =
+            localPt.x >= splitEl.x &&
+            localPt.x <= splitEl.x + splitEl.width &&
+            localPt.y >= splitEl.y &&
+            localPt.y <= splitEl.y + splitEl.height;
+          if (insideImg) {
+            e.currentTarget.style.cursor =
+              splitState.mode === 'vertical' ? 'ew-resize' : 'ns-resize';
+            return;
+          }
+        }
+        e.currentTarget.style.cursor = 'default';
+        return;
+      }
+
       if (currentTool === 'select') {
         // Check handle & rotation hover if elements selected
         if (selectedElements.length > 0 && selectionFrame) {
@@ -1115,11 +1649,31 @@ export default function App() {
             break;
           }
         }
-        setHoveredId(hovered);
 
         if (hovered) {
+          if (hoverClearTimerRef.current) {
+            clearTimeout(hoverClearTimerRef.current);
+            hoverClearTimerRef.current = null;
+          }
+          setHoveredId(hovered);
           e.currentTarget.style.cursor = selectedIds.has(hovered) ? 'move' : 'pointer';
         } else {
+          if (!isHoveringImageToolbarRef.current) {
+            const currentHoveredEl = hoveredId ? elements.find((el) => el.id === hoveredId) : null;
+            if (currentHoveredEl?.type === 'image') {
+              // Brief grace period so pointer moving onto the Crop/Split hover bar doesn't drop it
+              if (!hoverClearTimerRef.current) {
+                hoverClearTimerRef.current = setTimeout(() => {
+                  hoverClearTimerRef.current = null;
+                  if (!isHoveringImageToolbarRef.current) {
+                    setHoveredId(null);
+                  }
+                }, 180);
+              }
+            } else {
+              setHoveredId(null);
+            }
+          }
           e.currentTarget.style.cursor = 'default';
         }
       }
@@ -1130,6 +1684,74 @@ export default function App() {
     hasMovedRef.current = true;
 
     switch (interactionModeRef.current) {
+      case 'cropping': {
+        if (!cropState || !cropHandleRef.current || !initialCropBoxRef.current) break;
+        const cropEl = elements.find(
+          (el): el is ImageElement => el.id === cropState.elementId && el.type === 'image'
+        );
+        const delta = {
+          x: canvasPoint.x - dragStartCanvasPosRef.current.x,
+          y: canvasPoint.y - dragStartCanvasPosRef.current.y,
+        };
+        const localDelta = cropState.rotation
+          ? rotatePoint(delta, { x: 0, y: 0 }, -cropState.rotation)
+          : delta;
+        const init = initialCropBoxRef.current;
+        const full = cropState.fullBox;
+        const natW = cropEl ? cropEl.naturalWidth : 100;
+        const natH = cropEl ? cropEl.naturalHeight : 100;
+        const minW = Math.min(full.width, Math.max(24, (4 / Math.max(1, natW)) * full.width));
+        const minH = Math.min(full.height, Math.max(24, (4 / Math.max(1, natH)) * full.height));
+
+        let nextBox: CropBox;
+        const ch = cropHandleRef.current;
+        if (ch === 'move') {
+          const nx = Math.max(full.x, Math.min(full.x + full.width - init.width, init.x + localDelta.x));
+          const ny = Math.max(full.y, Math.min(full.y + full.height - init.height, init.y + localDelta.y));
+          nextBox = { x: nx, y: ny, width: init.width, height: init.height };
+        } else {
+          let left = init.x;
+          let top = init.y;
+          let right = init.x + init.width;
+          let bottom = init.y + init.height;
+
+          if (ch.includes('w')) {
+            left = Math.min(right - minW, Math.max(full.x, init.x + localDelta.x));
+          }
+          if (ch.includes('e')) {
+            right = Math.max(left + minW, Math.min(full.x + full.width, init.x + init.width + localDelta.x));
+          }
+          if (ch.includes('n')) {
+            top = Math.min(bottom - minH, Math.max(full.y, init.y + localDelta.y));
+          }
+          if (ch.includes('s')) {
+            bottom = Math.max(top + minH, Math.min(full.y + full.height, init.y + init.height + localDelta.y));
+          }
+          nextBox = { x: left, y: top, width: right - left, height: bottom - top };
+        }
+        setCropState((prev) => (prev ? { ...prev, cropBox: nextBox } : null));
+        break;
+      }
+
+      case 'splitting': {
+        if (!splitState) break;
+        const splitEl = elements.find(
+          (el): el is ImageElement => el.id === splitState.elementId && el.type === 'image'
+        );
+        if (!splitEl || splitState.mode === 'grid') break;
+        const localPt = splitEl.rotation
+          ? rotatePoint(canvasPoint, getElementCenter(splitEl), -splitEl.rotation)
+          : canvasPoint;
+        const nextRatio =
+          splitState.mode === 'vertical'
+            ? (localPt.x - splitEl.x) / Math.max(1, splitEl.width)
+            : (localPt.y - splitEl.y) / Math.max(1, splitEl.height);
+        setSplitState((prev) =>
+          prev ? { ...prev, ratio: Math.max(0.1, Math.min(0.9, nextRatio)) } : null
+        );
+        break;
+      }
+
       case 'panning': {
         const dx = screenPt.x - dragStartScreenPosRef.current.x;
         const dy = screenPt.y - dragStartScreenPosRef.current.y;
@@ -1581,6 +2203,14 @@ export default function App() {
 
       // Deselect / Escape
       if (e.key === 'Escape') {
+        if (cropState) {
+          setCropState(null);
+          return;
+        }
+        if (splitState) {
+          setSplitState(null);
+          return;
+        }
         if (isShapeMenuOpen) {
           setIsShapeMenuOpen(false);
           return;
@@ -1589,6 +2219,20 @@ export default function App() {
         setCurrentDraft(null);
         setEditingState(null);
         return;
+      }
+
+      // Enter confirms Crop or Split mode when active
+      if (e.key === 'Enter' && !isShapeMenuOpen) {
+        if (cropState) {
+          e.preventDefault();
+          applyCrop();
+          return;
+        }
+        if (splitState) {
+          e.preventDefault();
+          applySplit();
+          return;
+        }
       }
 
       // Arrow keys and Enter when shapes menu is open
@@ -1720,6 +2364,12 @@ export default function App() {
           setCurrentTool('note');
           setSelectedIds(new Set());
           break;
+        case 'i':
+          if (!e.ctrlKey && !e.metaKey) {
+            e.preventDefault();
+            imageInputRef.current?.click();
+          }
+          break;
         case '8':
         case 'm':
           e.preventDefault();
@@ -1790,6 +2440,10 @@ export default function App() {
     isShapeMenuOpen,
     highlightedShapeIndex,
     pushState,
+    cropState,
+    splitState,
+    applyCrop,
+    applySplit,
   ]);
 
   // Export as PNG (memoized)
@@ -1833,22 +2487,70 @@ export default function App() {
     a.click();
   }, [elements, canvasDimensions, viewport, isDark]);
 
-  // Export as JSON file (memoized)
-  const handleExportJSON = useCallback(() => {
-    const dataStr = 'data:text/json;charset=utf-8,' + encodeURIComponent(JSON.stringify(elements, null, 2));
+  // Export as JSON file (memoized, embeds image assets when present)
+  const handleExportJSON = useCallback(async () => {
+    const imageAssetIds = elements
+      .filter((el): el is ImageElement => el.type === 'image')
+      .map((el) => el.assetId);
+
+    let payload: unknown = elements;
+    if (imageAssetIds.length > 0) {
+      const assets = await exportAssetsAsDataUrls(imageAssetIds);
+      payload = { version: 1, elements, assets };
+    }
+
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
-    a.href = dataStr;
+    a.href = url;
     a.download = `whiteboard-backup-${Date.now()}.json`;
     a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   }, [elements]);
 
   // Import from JSON file (memoized, supports Undo)
   const handleImportJSON = useCallback(
     (importedElements: WhiteboardElement[]) => {
       setSelectedIds(new Set());
+      setCropState(null);
+      setSplitState(null);
       pushState(importedElements);
     },
     [pushState, setSelectedIds]
+  );
+
+  // Resolve active image for hover / crop / split floating overlay
+  const activeOverlayData = useMemo(() => {
+    if (cropState) {
+      const el = elements.find(
+        (item): item is ImageElement => item.id === cropState.elementId && item.type === 'image'
+      );
+      if (el) return { image: el, mode: 'crop' as const };
+    }
+    if (splitState) {
+      const el = elements.find(
+        (item): item is ImageElement => item.id === splitState.elementId && item.type === 'image'
+      );
+      if (el) return { image: el, mode: 'split' as const };
+    }
+    if (!editingState && !isPointerDownRef.current) {
+      const hoveredEl = hoveredId ? elements.find((e) => e.id === hoveredId) : null;
+      if (hoveredEl?.type === 'image') {
+        return { image: hoveredEl, mode: 'hover' as const };
+      }
+      if (selectedElements.length === 1 && selectedElements[0].type === 'image') {
+        return { image: selectedElements[0], mode: 'hover' as const };
+      }
+    }
+    return { image: null, mode: 'hover' as const };
+  }, [cropState, splitState, elements, editingState, hoveredId, selectedElements]);
+
+  const isActiveOverlayImageCropped = Boolean(
+    activeOverlayData.image &&
+      (activeOverlayData.image.cropX > 0 ||
+        activeOverlayData.image.cropY > 0 ||
+        activeOverlayData.image.cropWidth < activeOverlayData.image.naturalWidth ||
+        activeOverlayData.image.cropHeight < activeOverlayData.image.naturalHeight)
   );
 
   const getCanvasCursor = () => {
@@ -1861,7 +2563,69 @@ export default function App() {
   };
 
   return (
-    <div className={`relative w-screen h-screen overflow-hidden select-none font-['Plus_Jakarta_Sans'] ${isDark ? 'dark bg-[#0f1117]' : 'bg-[#f8fafc]'}`}>
+    <div
+      onDragOver={(e) => {
+        if (e.dataTransfer?.types?.includes('Files')) {
+          e.preventDefault();
+          setIsDraggingFile(true);
+        }
+      }}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+          setIsDraggingFile(false);
+        }
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        setIsDraggingFile(false);
+        const files = e.dataTransfer?.files;
+        if (files && files.length > 0) {
+          const screenPt = getScreenPointOnCanvas(e.clientX, e.clientY);
+          const canvasPt = screenToCanvas(screenPt.x, screenPt.y, viewport);
+          void addImageFiles(files, canvasPt);
+        }
+      }}
+      className={`relative w-screen h-screen overflow-hidden select-none font-['Plus_Jakarta_Sans'] ${isDark ? 'dark bg-[#0f1117]' : 'bg-[#f8fafc]'}`}
+    >
+      {/* Hidden File Input for Image Upload */}
+      <input
+        ref={imageInputRef}
+        type="file"
+        accept="image/png,image/jpeg,image/webp,image/gif,image/svg+xml"
+        multiple
+        onChange={(e) => {
+          const files = e.target.files;
+          if (files && files.length > 0) {
+            void addImageFiles(files);
+          }
+          e.target.value = '';
+        }}
+        className="hidden"
+      />
+
+      {/* Subtle Drag-Over Drop Prompt */}
+      {isDraggingFile && (
+        <div className="absolute inset-4 z-40 pointer-events-none rounded-2xl border-2 border-dashed border-indigo-500 bg-indigo-500/10 backdrop-blur-[2px] flex items-center justify-center">
+          <div className="px-4 py-2.5 rounded-xl bg-white/95 dark:bg-zinc-900/95 shadow-xl border border-indigo-200 dark:border-indigo-800 text-sm font-medium text-indigo-700 dark:text-indigo-300">
+            Drop image to add to board (max 5 MB)
+          </div>
+        </div>
+      )}
+
+      {/* Non-blocking Toast Banner */}
+      {toastMessage && (
+        <div
+          role="status"
+          className={`absolute top-16 left-1/2 -translate-x-1/2 z-50 px-3.5 py-2 rounded-xl shadow-lg border text-xs font-medium backdrop-blur-md animate-in fade-in slide-in-from-top-2 duration-150 ${
+            toastMessage.tone === 'error'
+              ? 'bg-red-50/95 dark:bg-red-950/90 border-red-200 dark:border-red-800 text-red-700 dark:text-red-200'
+              : 'bg-white/95 dark:bg-zinc-900/95 border-slate-200 dark:border-zinc-700 text-slate-700 dark:text-zinc-200'
+          }`}
+        >
+          {toastMessage.text}
+        </div>
+      )}
+
       {/* 1. Top Header */}
       <TopHeader
         isDark={isDark}
@@ -1870,7 +2634,11 @@ export default function App() {
         canRedo={canRedo}
         onUndo={undo}
         onRedo={redo}
-        onClear={clearBoard}
+        onClear={() => {
+          setCropState(null);
+          setSplitState(null);
+          clearBoard();
+        }}
         gridType={gridType}
         onCycleGrid={() => {
           setGridType((g) => (g === 'dots' ? 'grid' : g === 'grid' ? 'none' : 'dots'));
@@ -1930,6 +2698,39 @@ export default function App() {
         className="absolute inset-0 block touch-none"
       />
 
+      {/* 3b. Image Hover Actions (Crop / Split) & Mode Confirmation Bar */}
+      <ImageActionOverlay
+        targetImage={activeOverlayData.image}
+        viewport={viewport}
+        canvasWidth={canvasDimensions.width}
+        canvasHeight={canvasDimensions.height}
+        mode={activeOverlayData.mode}
+        isAlreadyCropped={isActiveOverlayImageCropped}
+        splitMode={splitState?.mode || 'vertical'}
+        onStartCrop={startCropMode}
+        onStartSplit={startSplitMode}
+        onApplyCrop={applyCrop}
+        onResetCrop={resetCropBox}
+        onCancelMode={() => {
+          setCropState(null);
+          setSplitState(null);
+        }}
+        onChangeSplitMode={(m) =>
+          setSplitState((prev) => (prev ? { ...prev, mode: m, ratio: 0.5 } : null))
+        }
+        onApplySplit={applySplit}
+        onToolbarPointerEnter={() => {
+          isHoveringImageToolbarRef.current = true;
+          if (hoverClearTimerRef.current) {
+            clearTimeout(hoverClearTimerRef.current);
+            hoverClearTimerRef.current = null;
+          }
+        }}
+        onToolbarPointerLeave={() => {
+          isHoveringImageToolbarRef.current = false;
+        }}
+      />
+
       {/* 4. Inline Text / Sticky Note Editor */}
       {editingState && (
         <InlineTextEditor
@@ -1950,6 +2751,8 @@ export default function App() {
         currentTool={currentTool}
         onSelectTool={(tool) => {
           setCurrentTool(tool);
+          setCropState(null);
+          setSplitState(null);
           if (['rectangle', 'circle', 'arrow', 'line'].includes(tool)) {
             setActiveShape(tool);
           }
@@ -1963,6 +2766,7 @@ export default function App() {
         setIsShapeMenuOpen={setIsShapeMenuOpen}
         highlightedShapeIndex={highlightedShapeIndex}
         setHighlightedShapeIndex={setHighlightedShapeIndex}
+        onAddImage={() => imageInputRef.current?.click()}
         isDark={isDark}
       />
 

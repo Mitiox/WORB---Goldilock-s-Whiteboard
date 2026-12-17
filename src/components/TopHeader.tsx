@@ -16,6 +16,7 @@ import {
   Keyboard,
 } from 'lucide-react';
 import { Viewport, WhiteboardElement } from '../types/whiteboard';
+import { importAssetsFromDataUrls } from '../utils/imageManager';
 
 interface TopHeaderProps {
   isDark: boolean;
@@ -109,16 +110,25 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
     try {
       const text = await file.text();
       const parsed = JSON.parse(text);
-      if (!Array.isArray(parsed)) {
+      let rawElements: unknown[] | null = null;
+      if (Array.isArray(parsed)) {
+        rawElements = parsed;
+      } else if (parsed && typeof parsed === 'object' && Array.isArray(parsed.elements)) {
+        rawElements = parsed.elements;
+        if (parsed.assets && typeof parsed.assets === 'object') {
+          await importAssetsFromDataUrls(parsed.assets as Record<string, string>);
+        }
+      }
+      if (!rawElements) {
         triggerClickTooltip('Invalid JSON format');
         return;
       }
-      const validElements = parsed.filter(
+      const validElements = rawElements.filter(
         (item): item is WhiteboardElement =>
           Boolean(item) &&
           typeof item === 'object' &&
-          typeof item.id === 'string' &&
-          ['stroke', 'text', 'shape', 'note'].includes(item.type)
+          typeof (item as WhiteboardElement).id === 'string' &&
+          ['stroke', 'text', 'shape', 'note', 'image'].includes((item as WhiteboardElement).type)
       );
       onImportJSON(validElements);
       triggerClickTooltip(`Imported ${validElements.length} ${validElements.length === 1 ? 'item' : 'items'}`);

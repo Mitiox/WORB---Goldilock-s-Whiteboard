@@ -6,6 +6,8 @@ import {
   WhiteboardElement,
 } from '../types/whiteboard';
 
+export const ROTATION_HANDLE_OFFSET = 24;
+
 export function generateId(): string {
   if (typeof crypto !== 'undefined' && crypto.randomUUID) {
     return crypto.randomUUID();
@@ -130,7 +132,8 @@ export function getElementBoundingBox(
       };
       break;
     }
-    case 'note': {
+    case 'note':
+    case 'image': {
       rawBox = {
         minX: element.x,
         minY: element.y,
@@ -251,7 +254,8 @@ function isPointInElementUnrotated(
       return false;
     }
     case 'text':
-    case 'note': {
+    case 'note':
+    case 'image': {
       return (
         point.x >= box.minX - tolerance &&
         point.x <= box.maxX + tolerance &&
@@ -309,7 +313,8 @@ export function moveElement(element: WhiteboardElement, dx: number, dy: number):
     }
     case 'text':
     case 'note':
-    case 'shape': {
+    case 'shape':
+    case 'image': {
       return {
         ...element,
         x: element.x + dx,
@@ -573,6 +578,54 @@ export function resizeElement(
       };
       break;
     }
+    case 'image': {
+      if (!isGroupResize && unrotatedEl.width > 0 && unrotatedEl.height > 0) {
+        const elMinX = unrotatedEl.x;
+        const elMaxX = unrotatedEl.x + unrotatedEl.width;
+        const elMinY = unrotatedEl.y;
+        const elMaxY = unrotatedEl.y + unrotatedEl.height;
+        const elW = unrotatedEl.width;
+        const elH = unrotatedEl.height;
+
+        const signX = handle.includes('e') ? 1 : handle.includes('w') ? -1 : 0;
+        const signY = handle.includes('s') ? 1 : handle.includes('n') ? -1 : 0;
+
+        let rawScale = 1;
+        if (signX !== 0 && signY !== 0) {
+          const denom = elW * elW + elH * elH;
+          rawScale = 1 + (signX * elW * localDelta.x + signY * elH * localDelta.y) / denom;
+        } else if (signX !== 0) {
+          rawScale = 1 + (signX * localDelta.x) / elW;
+        } else if (signY !== 0) {
+          rawScale = 1 + (signY * localDelta.y) / elH;
+        }
+
+        const minDim = Math.min(elW, elH);
+        const minScale = Math.min(1, 24 / Math.max(1, minDim));
+        const scale = Math.max(minScale, rawScale);
+
+        const anchorX = signX === 1 ? elMinX : signX === -1 ? elMaxX : (elMinX + elMaxX) / 2;
+        const anchorY = signY === 1 ? elMinY : signY === -1 ? elMaxY : (elMinY + elMaxY) / 2;
+
+        scaledEl = {
+          ...unrotatedEl,
+          x: anchorX + (unrotatedEl.x - anchorX) * scale,
+          y: anchorY + (unrotatedEl.y - anchorY) * scale,
+          width: elW * scale,
+          height: elH * scale,
+        };
+        break;
+      }
+
+      scaledEl = {
+        ...unrotatedEl,
+        x: newMinX + (unrotatedEl.x - minX) * scaleX,
+        y: newMinY + (unrotatedEl.y - minY) * scaleY,
+        width: Math.max(24, unrotatedEl.width * scaleX),
+        height: Math.max(24, unrotatedEl.height * scaleY),
+      };
+      break;
+    }
   }
 
   if (frameRotation) {
@@ -621,7 +674,7 @@ export function getRotationHandlePosition(
 ): Point {
   const midX = box.minX + box.width / 2;
   const midY = box.minY + box.height / 2;
-  const offsetDistance = 24 / zoom;
+  const offsetDistance = ROTATION_HANDLE_OFFSET / zoom;
   const handleUnrotated: Point = {
     x: midX,
     y: box.minY - offsetDistance,

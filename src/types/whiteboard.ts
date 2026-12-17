@@ -98,7 +98,36 @@ export interface NoteElement extends BaseElement {
   fontSize: number;
 }
 
-export type WhiteboardElement = StrokeElement | TextElement | ShapeElement | NoteElement;
+export interface ImageElement extends BaseElement {
+  type: 'image';
+  assetId: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  naturalWidth: number;
+  naturalHeight: number;
+  cropX: number;
+  cropY: number;
+  cropWidth: number;
+  cropHeight: number;
+}
+
+export type SplitMode = 'vertical' | 'horizontal' | 'grid';
+
+export interface CropBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export type WhiteboardElement =
+  | StrokeElement
+  | TextElement
+  | ShapeElement
+  | NoteElement
+  | ImageElement;
 
 export type ResizeHandle = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
 

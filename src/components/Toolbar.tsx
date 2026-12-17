@@ -12,6 +12,7 @@ import {
   Minus,
   Type,
   StickyNote,
+  ImagePlus,
   Hand,
   ChevronDown,
 } from 'lucide-react';
@@ -26,6 +27,7 @@ interface ToolbarProps {
   setIsShapeMenuOpen: (open: boolean) => void;
   highlightedShapeIndex: number;
   setHighlightedShapeIndex: React.Dispatch<React.SetStateAction<number>>;
+  onAddImage: () => void;
   isDark?: boolean;
 }
 
@@ -55,6 +57,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   setIsShapeMenuOpen,
   highlightedShapeIndex,
   setHighlightedShapeIndex,
+  onAddImage,
   isDark = false,
 }) => {
   const isShapeActive = ['rectangle', 'circle', 'arrow', 'line'].includes(currentTool);
@@ -355,6 +358,21 @@ export const Toolbar: React.FC<ToolbarProps> = ({
       >
         <StickyNote className="w-4 h-4" />
         <span className="sr-only">Sticky Note (7 / N)</span>
+      </button>
+
+      {/* 8b. Add Image */}
+      <button
+        onClick={() => {
+          onAddImage();
+          triggerClickTooltip('Add Image (I · max 5 MB)');
+        }}
+        onMouseEnter={() => showTooltip('Add Image (I · max 5 MB)')}
+        onMouseLeave={hideTooltip}
+        title="Add Image (I) - Upload PNG, JPG, WebP, GIF, or SVG (max 5 MB)"
+        className="relative flex items-center justify-center p-1.5 sm:p-2.5 rounded-xl shrink-0 transition-all hover:bg-white/40 dark:hover:bg-white/10 text-slate-700 dark:text-zinc-200"
+      >
+        <ImagePlus className="w-4 h-4" />
+        <span className="sr-only">Add Image (I)</span>
       </button>
 
       {/* Divider 3 - Clearly visible */}

@@ -23,6 +23,7 @@ import {
   Group,
   Ungroup,
   Wand2,
+  Image as ImageIcon,
 } from 'lucide-react';
 import { StrokeStyle, ToolType, WhiteboardElement } from '../types/whiteboard';
 
@@ -116,6 +117,8 @@ export const PropertiesBar: React.FC<PropertiesBarProps> = ({
 
   const hasTextSelected = selectedElements.some((e) => e.type === 'text');
   const hasNoteSelected = selectedElements.some((e) => e.type === 'note');
+  const isOnlyImageSelected =
+    hasSelection && selectedElements.every((e) => e.type === 'image');
   const isOnlyTextOrNoteSelected =
     hasSelection && selectedElements.every((e) => e.type === 'text' || e.type === 'note');
   const isTextOrNoteTool = currentTool === 'text' || currentTool === 'note';
@@ -124,8 +127,10 @@ export const PropertiesBar: React.FC<PropertiesBarProps> = ({
   const showFontSize = isTextOrNoteTool || isOnlyTextOrNoteSelected;
   const showStrokeSize =
     !showFontSize &&
+    !isOnlyImageSelected &&
     (['pen', 'highlighter', 'rectangle', 'circle', 'line', 'arrow'].includes(currentTool) ||
       (hasSelection && selectedElements.some((e) => e.type === 'stroke' || e.type === 'shape')));
+  const showColorPicker = !isOnlyImageSelected;
 
   const isTextTool = currentTool === 'text' || hasTextSelected;
   const isNoteTool = currentTool === 'note' || hasNoteSelected;
@@ -211,7 +216,11 @@ export const PropertiesBar: React.FC<PropertiesBarProps> = ({
         return <LassoSelect className="w-4 h-4" />;
       case 'select':
       default:
-        return <MousePointer className="w-4 h-4" />;
+        return isOnlyImageSelected ? (
+          <ImageIcon className="w-4 h-4" />
+        ) : (
+          <MousePointer className="w-4 h-4" />
+        );
     }
   };
 
@@ -449,6 +458,7 @@ export const PropertiesBar: React.FC<PropertiesBarProps> = ({
           ) : null}
 
           {/* 2. Color Selection */}
+          {showColorPicker && (
           <div className="flex flex-col gap-1.5 pt-1">
             <div className="flex items-center justify-between text-[11px] font-medium text-slate-500 dark:text-zinc-400">
               <span>{isNoteTool ? 'Note Background' : 'Color'}</span>
@@ -511,6 +521,7 @@ export const PropertiesBar: React.FC<PropertiesBarProps> = ({
               </div>
             )}
           </div>
+          )}
 
           {/* 3. Stroke Style (Solid, Dashed, Dotted) for pen, shapes, lines */}
           {showStrokeSize && !isNoteTool && (
