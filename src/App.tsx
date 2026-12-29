@@ -64,6 +64,47 @@ interface SplitState {
   ratio: number;
 }
 
+const CLIPBOARD_MARKER = '__worb_clipboard__';
+const VALID_ELEMENT_TYPES = new Set(['stroke', 'text', 'shape', 'note', 'image']);
+
+function cloneElementData(el: WhiteboardElement): WhiteboardElement {
+  return moveElement(el, 0, 0);
+}
+
+function parseClipboardPayload(raw: string): WhiteboardElement[] | null {
+  if (!raw || !raw.includes(CLIPBOARD_MARKER)) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (
+      !parsed ||
+      parsed[CLIPBOARD_MARKER] !== 1 ||
+      !Array.isArray(parsed.elements) ||
+      parsed.elements.length === 0
+    ) {
+      return null;
+    }
+    const valid = parsed.elements.filter((item: unknown): item is WhiteboardElement => {
+      if (!item || typeof item !== 'object') return false;
+      const candidate = item as Record<string, unknown>;
+      if (typeof candidate.type !== 'string' || !VALID_ELEMENT_TYPES.has(candidate.type)) {
+        return false;
+      }
+      if (candidate.type === 'stroke') {
+        return Array.isArray(candidate.points) && candidate.points.length > 0;
+      }
+      return (
+        typeof candidate.x === 'number' &&
+        typeof candidate.y === 'number' &&
+        Number.isFinite(candidate.x) &&
+        Number.isFinite(candidate.y)
+      );
+    });
+    return valid.length > 0 ? valid : null;
+  } catch {
+    return null;
+  }
+}
+
 export default function App() {
   // Theme state
   const [isDark, setIsDark] = useState<boolean>(() => {
@@ -158,6 +199,10 @@ export default function App() {
   const hoverClearTimerRef = useRef<NodeJS.Timeout | null>(null);
   const cropHandleRef = useRef<ResizeHandle | 'move' | null>(null);
   const initialCropBoxRef = useRef<CropBox | null>(null);
+  const clipboardElementsRef = useRef<WhiteboardElement[]>([]);
+  const pasteCountRef = useRef<number>(0);
+  const pasteEventHandledAtRef = useRef<number>(0);
+  const pasteFallbackTimerRef = useRef<NodeJS.Timeout | null>(null);
 
   const showToast = useCallback((text: string, tone: 'error' | 'info' = 'info') => {
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
@@ -599,6 +644,147 @@ export default function App() {
     pushState(updated);
   }, [elements, selectedIds, pushState, setSelectedIds]);
 
+  const copySelectedElements = useCallback(() => {
+    if (selectedIds.size === 0) return;
+    const toCopy = elements
+      .filter((el) => selectedIds.has(el.id))
+      .sort((a, b) => a.zIndex - b.zIndex)
+      .map(cloneElementData);
+    if (toCopy.length === 0) return;
+
+    clipboardElementsRef.current = toCopy;
+    pasteCountRef.current = 0;
+
+    // Best-effort sync to system clipboard for cross-tab pasting
+    try {
+      const payload = JSON.stringify({
+        [CLIPBOARD_MARKER]: 1,
+        elements: toCopy,
+      });
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        void navigator.clipboard.writeText(payload).catch(() => {});
+      }
+    } catch {
+      // Clipboard API may be restricted inside sandboxed iframes
+    }
+
+    showToast(
+      toCopy.length === 1 ? 'Copied 1 element' : `Copied ${toCopy.length} elements`,
+      'info'
+    );
+  }, [elements, selectedIds, showToast]);
+
+  const cutSelectedElements = useCallback(() => {
+    if (selectedIds.size === 0) return;
+    const toCut = elements
+      .filter((el) => selectedIds.has(el.id))
+      .sort((a, b) => a.zIndex - b.zIndex)
+      .map(cloneElementData);
+    if (toCut.length === 0) return;
+
+    clipboardElementsRef.current = toCut;
+    pasteCountRef.current = 0;
+
+    try {
+      const payload = JSON.stringify({
+        [CLIPBOARD_MARKER]: 1,
+        elements: toCut,
+      });
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        void navigator.clipboard.writeText(payload).catch(() => {});
+      }
+    } catch {
+      // Clipboard API may be restricted inside sandboxed iframes
+    }
+
+    setCropState(null);
+    setSplitState(null);
+    setHoveredId(null);
+    const remaining = elements.filter((el) => !selectedIds.has(el.id));
+    setSelectedIds(new Set());
+    pushState(remaining);
+
+    showToast(
+      toCut.length === 1 ? 'Cut 1 element' : `Cut ${toCut.length} elements`,
+      'info'
+    );
+  }, [elements, selectedIds, pushState, setSelectedIds, showToast]);
+
+  const pasteElements = useCallback(
+    (externalElements?: WhiteboardElement[]) => {
+      const source =
+        externalElements && externalElements.length > 0
+          ? externalElements
+          : clipboardElementsRef.current;
+      if (source.length === 0) return false;
+
+      const sortedSource = [...source].sort((a, b) => a.zIndex - b.zIndex);
+      const sourceBox = getCombinedBoundingBox(sortedSource);
+
+      pasteCountRef.current += 1;
+      const step = Math.max(12, Math.round(24 / Math.max(0.15, viewport.zoom)));
+      let dx = step * pasteCountRef.current;
+      let dy = step * pasteCountRef.current;
+
+      if (sourceBox) {
+        const vpTopLeft = screenToCanvas(0, 0, viewport);
+        const vpBottomRight = screenToCanvas(
+          canvasDimensions.width,
+          canvasDimensions.height,
+          viewport
+        );
+        const isInView =
+          sourceBox.maxX >= vpTopLeft.x &&
+          sourceBox.minX <= vpBottomRight.x &&
+          sourceBox.maxY >= vpTopLeft.y &&
+          sourceBox.minY <= vpBottomRight.y;
+
+        if (!isInView) {
+          const vpCenterX = (vpTopLeft.x + vpBottomRight.x) / 2;
+          const vpCenterY = (vpTopLeft.y + vpBottomRight.y) / 2;
+          const srcCenterX = sourceBox.minX + sourceBox.width / 2;
+          const srcCenterY = sourceBox.minY + sourceBox.height / 2;
+          const cascadeOffset = (pasteCountRef.current - 1) * step;
+          dx = vpCenterX - srcCenterX + cascadeOffset;
+          dy = vpCenterY - srcCenterY + cascadeOffset;
+        }
+      }
+
+      const groupMap = new Map<string, string>();
+      sortedSource.forEach((el) => {
+        if (el.groupId && !groupMap.has(el.groupId)) {
+          groupMap.set(el.groupId, `group-${generateId()}`);
+        }
+      });
+
+      const baseZ = Math.max(Date.now(), ...elements.map((el) => el.zIndex)) + 1;
+      const newSelected = new Set<string>();
+
+      const pasted: WhiteboardElement[] = sortedSource.map((el, idx) => {
+        const newId = generateId();
+        newSelected.add(newId);
+        const moved = moveElement(el, dx, dy);
+        const newGroupId = el.groupId ? groupMap.get(el.groupId) : undefined;
+        const { groupId: _oldGroupId, ...rest } = moved;
+        return {
+          ...rest,
+          id: newId,
+          zIndex: baseZ + idx,
+          ...(newGroupId ? { groupId: newGroupId } : {}),
+        } as WhiteboardElement;
+      });
+
+      setCropState(null);
+      setSplitState(null);
+      setEditingState(null);
+      setCurrentTool('select');
+      setSelectedIds(newSelected);
+      pushState([...elements, ...pasted]);
+      return true;
+    },
+    [canvasDimensions.width, canvasDimensions.height, elements, pushState, setSelectedIds, viewport]
+  );
+
   const bringToFront = useCallback(() => {
     if (selectedIds.size === 0) return;
     const maxZ = Math.max(0, ...elements.map((e) => e.zIndex));
@@ -933,33 +1119,62 @@ export default function App() {
     [canvasDimensions.width, canvasDimensions.height, viewport, elements, pushState, setSelectedIds, showToast]
   );
 
-  // Clipboard paste support for images (Ctrl+V)
+  // Clipboard paste support for images & whiteboard elements (Ctrl+V / Cmd+V)
   useEffect(() => {
     const handlePaste = (e: ClipboardEvent) => {
       if (
         document.activeElement instanceof HTMLInputElement ||
-        document.activeElement instanceof HTMLTextAreaElement
+        document.activeElement instanceof HTMLTextAreaElement ||
+        (document.activeElement instanceof HTMLElement &&
+          document.activeElement.isContentEditable)
       ) {
         return;
       }
+
       const items = e.clipboardData?.items;
-      if (!items) return;
-      const imageFiles: File[] = [];
-      for (let i = 0; i < items.length; i++) {
-        const item = items[i];
-        if (item.kind === 'file' && item.type.startsWith('image/')) {
-          const f = item.getAsFile();
-          if (f) imageFiles.push(f);
+      if (items) {
+        const imageFiles: File[] = [];
+        for (let i = 0; i < items.length; i++) {
+          const item = items[i];
+          if (item.kind === 'file' && item.type.startsWith('image/')) {
+            const f = item.getAsFile();
+            if (f) imageFiles.push(f);
+          }
+        }
+        if (imageFiles.length > 0) {
+          pasteEventHandledAtRef.current = Date.now();
+          e.preventDefault();
+          void addImageFiles(imageFiles);
+          return;
         }
       }
-      if (imageFiles.length > 0) {
+
+      const plainText = e.clipboardData?.getData('text/plain') || '';
+      const parsedElements = parseClipboardPayload(plainText);
+      if (parsedElements) {
+        pasteEventHandledAtRef.current = Date.now();
         e.preventDefault();
-        void addImageFiles(imageFiles);
+        pasteElements(parsedElements);
+        return;
+      }
+
+      if (clipboardElementsRef.current.length > 0) {
+        pasteEventHandledAtRef.current = Date.now();
+        e.preventDefault();
+        pasteElements();
       }
     };
     window.addEventListener('paste', handlePaste);
     return () => window.removeEventListener('paste', handlePaste);
-  }, [addImageFiles]);
+  }, [addImageFiles, pasteElements]);
+
+  useEffect(() => {
+    return () => {
+      if (pasteFallbackTimerRef.current) {
+        clearTimeout(pasteFallbackTimerRef.current);
+      }
+    };
+  }, []);
 
   // Enter interactive Crop Mode for an image
   const startCropMode = useCallback(
@@ -980,6 +1195,11 @@ export default function App() {
         width: target.width,
         height: target.height,
       };
+      if (hoverClearTimerRef.current) {
+        clearTimeout(hoverClearTimerRef.current);
+        hoverClearTimerRef.current = null;
+      }
+      isHoveringImageToolbarRef.current = false;
       setSplitState(null);
       setSelectedIds(new Set([target.id]));
       setCurrentTool('select');
@@ -1049,6 +1269,12 @@ export default function App() {
       };
     });
 
+    if (hoverClearTimerRef.current) {
+      clearTimeout(hoverClearTimerRef.current);
+      hoverClearTimerRef.current = null;
+    }
+    isHoveringImageToolbarRef.current = false;
+    setHoveredId(null);
     pushState(updated);
     setSelectedIds(new Set([el.id]));
     setCropState(null);
@@ -1059,6 +1285,11 @@ export default function App() {
     (imageId: string) => {
       const target = elements.find((el): el is ImageElement => el.id === imageId && el.type === 'image');
       if (!target) return;
+      if (hoverClearTimerRef.current) {
+        clearTimeout(hoverClearTimerRef.current);
+        hoverClearTimerRef.current = null;
+      }
+      isHoveringImageToolbarRef.current = false;
       setCropState(null);
       setSelectedIds(new Set([target.id]));
       setCurrentTool('select');
@@ -1193,6 +1424,12 @@ export default function App() {
       );
     }
 
+    if (hoverClearTimerRef.current) {
+      clearTimeout(hoverClearTimerRef.current);
+      hoverClearTimerRef.current = null;
+    }
+    isHoveringImageToolbarRef.current = false;
+    setHoveredId(null);
     const updated = elements.flatMap((item) => (item.id === el.id ? slices : [item]));
     pushState(updated);
     setSelectedIds(new Set(slices.map((s) => s.id)));
@@ -1202,6 +1439,12 @@ export default function App() {
   // Pointer Down
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (editingState) return; // Finish editing first
+
+    if (hoverClearTimerRef.current) {
+      clearTimeout(hoverClearTimerRef.current);
+      hoverClearTimerRef.current = null;
+    }
+    isHoveringImageToolbarRef.current = false;
 
     const screenPt = getScreenPointOnCanvas(e.clientX, e.clientY);
 
@@ -1676,6 +1919,8 @@ export default function App() {
           }
           e.currentTarget.style.cursor = 'default';
         }
+      } else if (hoveredId) {
+        setHoveredId(null);
       }
       return;
     }
@@ -2125,10 +2370,12 @@ export default function App() {
   // Keyboard shortcut listener
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      // Ignore if currently typing in an input or textarea
+      // Ignore if currently typing in an input, textarea, or contenteditable
       if (
         document.activeElement instanceof HTMLInputElement ||
-        document.activeElement instanceof HTMLTextAreaElement
+        document.activeElement instanceof HTMLTextAreaElement ||
+        (document.activeElement instanceof HTMLElement &&
+          document.activeElement.isContentEditable)
       ) {
         return;
       }
@@ -2182,6 +2429,36 @@ export default function App() {
           setCurrentTool('select');
           setSelectedIds(new Set(elements.map((el) => el.id)));
         }
+        return;
+      }
+
+      // Copy (Ctrl+C / Cmd+C)
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'c') {
+        e.preventDefault();
+        copySelectedElements();
+        return;
+      }
+
+      // Cut (Ctrl+X / Cmd+X)
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'x') {
+        e.preventDefault();
+        cutSelectedElements();
+        return;
+      }
+
+      // Paste (Ctrl+V / Cmd+V): let native paste event handle images/system clipboard first,
+      // with a short fallback for environments where paste events don't fire on non-editable canvas.
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'v') {
+        const keydownAt = Date.now();
+        if (pasteFallbackTimerRef.current) {
+          clearTimeout(pasteFallbackTimerRef.current);
+        }
+        pasteFallbackTimerRef.current = setTimeout(() => {
+          pasteFallbackTimerRef.current = null;
+          if (pasteEventHandledAtRef.current < keydownAt && clipboardElementsRef.current.length > 0) {
+            pasteElements();
+          }
+        }, 40);
         return;
       }
 
@@ -2431,6 +2708,9 @@ export default function App() {
   }, [
     undo,
     redo,
+    copySelectedElements,
+    cutSelectedElements,
+    pasteElements,
     duplicateSelectedElements,
     deleteSelectedElements,
     selectedIds,
@@ -2533,7 +2813,7 @@ export default function App() {
       );
       if (el) return { image: el, mode: 'split' as const };
     }
-    if (!editingState && !isPointerDownRef.current) {
+    if (!editingState && !isPointerDownRef.current && currentTool === 'select') {
       const hoveredEl = hoveredId ? elements.find((e) => e.id === hoveredId) : null;
       if (hoveredEl?.type === 'image') {
         return { image: hoveredEl, mode: 'hover' as const };
@@ -2543,7 +2823,17 @@ export default function App() {
       }
     }
     return { image: null, mode: 'hover' as const };
-  }, [cropState, splitState, elements, editingState, hoveredId, selectedElements]);
+  }, [cropState, splitState, elements, editingState, currentTool, hoveredId, selectedElements]);
+
+  useEffect(() => {
+    if (!activeOverlayData.image) {
+      isHoveringImageToolbarRef.current = false;
+      if (hoverClearTimerRef.current) {
+        clearTimeout(hoverClearTimerRef.current);
+        hoverClearTimerRef.current = null;
+      }
+    }
+  }, [activeOverlayData.image]);
 
   const isActiveOverlayImageCropped = Boolean(
     activeOverlayData.image &&
@@ -2695,7 +2985,7 @@ export default function App() {
         onPointerLeave={() => setLaserPointerPos(null)}
         onDoubleClick={handleDoubleClick}
         style={{ cursor: getCanvasCursor() }}
-        className="absolute inset-0 block touch-none"
+        className="absolute inset-0 w-full h-full block touch-none"
       />
 
       {/* 3b. Image Hover Actions (Crop / Split) & Mode Confirmation Bar */}
@@ -2705,6 +2995,10 @@ export default function App() {
         canvasWidth={canvasDimensions.width}
         canvasHeight={canvasDimensions.height}
         mode={activeOverlayData.mode}
+        isSelected={Boolean(activeOverlayData.image && selectedIds.has(activeOverlayData.image.id))}
+        cropBox={cropState?.cropBox ?? null}
+        cropPivotCenter={cropState?.pivotCenter ?? null}
+        cropRotation={cropState?.rotation ?? 0}
         isAlreadyCropped={isActiveOverlayImageCropped}
         splitMode={splitState?.mode || 'vertical'}
         onStartCrop={startCropMode}
@@ -2712,6 +3006,12 @@ export default function App() {
         onApplyCrop={applyCrop}
         onResetCrop={resetCropBox}
         onCancelMode={() => {
+          if (hoverClearTimerRef.current) {
+            clearTimeout(hoverClearTimerRef.current);
+            hoverClearTimerRef.current = null;
+          }
+          isHoveringImageToolbarRef.current = false;
+          setHoveredId(null);
           setCropState(null);
           setSplitState(null);
         }}
