@@ -199,8 +199,11 @@ export default function App() {
   const hoverClearTimerRef = useRef<NodeJS.Timeout | null>(null);
   const cropHandleRef = useRef<ResizeHandle | 'move' | null>(null);
   const initialCropBoxRef = useRef<CropBox | null>(null);
+  const [isPropertiesOpen, setIsPropertiesOpen] = useState<boolean>(false);
   const clipboardElementsRef = useRef<WhiteboardElement[]>([]);
   const pasteCountRef = useRef<number>(0);
+  const lastPasteAnchorRef = useRef<Point | null>(null);
+  const lastPointerScreenPosRef = useRef<Point | null>(null);
   const pasteEventHandledAtRef = useRef<number>(0);
   const pasteFallbackTimerRef = useRef<NodeJS.Timeout | null>(null);
 
@@ -299,6 +302,30 @@ export default function App() {
       window.visualViewport?.removeEventListener('scroll', updateDimensions);
     };
   }, []);
+
+  // Track cursor screen position relative to canvas so paste lands at the cursor
+  useEffect(() => {
+    const handleWindowPointerMove = (e: PointerEvent) => {
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const rect = canvas.getBoundingClientRect();
+      if (
+        e.clientX >= rect.left &&
+        e.clientX <= rect.right &&
+        e.clientY >= rect.top &&
+        e.clientY <= rect.bottom
+      ) {
+        const scaleX = rect.width > 0 ? canvasDimensions.width / rect.width : 1;
+        const scaleY = rect.height > 0 ? canvasDimensions.height / rect.height : 1;
+        lastPointerScreenPosRef.current = {
+          x: (e.clientX - rect.left) * scaleX,
+          y: (e.clientY - rect.top) * scaleY,
+        };
+      }
+    };
+    window.addEventListener('pointermove', handleWindowPointerMove, { passive: true });
+    return () => window.removeEventListener('pointermove', handleWindowPointerMove);
+  }, [canvasDimensions.width, canvasDimensions.height]);
 
   // Convert client (viewport) coordinates to exact canvas logical coordinates (fixes phone Y-offset)
   const getScreenPointOnCanvas = useCallback(
@@ -721,32 +748,58 @@ export default function App() {
       const sortedSource = [...source].sort((a, b) => a.zIndex - b.zIndex);
       const sourceBox = getCombinedBoundingBox(sortedSource);
 
-      pasteCountRef.current += 1;
       const step = Math.max(12, Math.round(24 / Math.max(0.15, viewport.zoom)));
-      let dx = step * pasteCountRef.current;
-      let dy = step * pasteCountRef.current;
+      const cursorScreen = lastPointerScreenPosRef.current;
+      let dx = 0;
+      let dy = 0;
 
-      if (sourceBox) {
-        const vpTopLeft = screenToCanvas(0, 0, viewport);
-        const vpBottomRight = screenToCanvas(
-          canvasDimensions.width,
-          canvasDimensions.height,
-          viewport
-        );
-        const isInView =
-          sourceBox.maxX >= vpTopLeft.x &&
-          sourceBox.minX <= vpBottomRight.x &&
-          sourceBox.maxY >= vpTopLeft.y &&
-          sourceBox.minY <= vpBottomRight.y;
+      if (sourceBox && cursorScreen) {
+        const cursorCanvas = screenToCanvas(cursorScreen.x, cursorScreen.y, viewport);
+        const lastAnchor = lastPasteAnchorRef.current;
+        const movedFromLastAnchor =
+          !lastAnchor ||
+          Math.hypot(cursorCanvas.x - lastAnchor.x, cursorCanvas.y - lastAnchor.y) >
+            12 / Math.max(0.15, viewport.zoom);
 
-        if (!isInView) {
-          const vpCenterX = (vpTopLeft.x + vpBottomRight.x) / 2;
-          const vpCenterY = (vpTopLeft.y + vpBottomRight.y) / 2;
-          const srcCenterX = sourceBox.minX + sourceBox.width / 2;
-          const srcCenterY = sourceBox.minY + sourceBox.height / 2;
-          const cascadeOffset = (pasteCountRef.current - 1) * step;
-          dx = vpCenterX - srcCenterX + cascadeOffset;
-          dy = vpCenterY - srcCenterY + cascadeOffset;
+        if (movedFromLastAnchor) {
+          pasteCountRef.current = 1;
+          lastPasteAnchorRef.current = cursorCanvas;
+        } else {
+          pasteCountRef.current += 1;
+        }
+
+        const cascade = (pasteCountRef.current - 1) * step;
+        const srcCenterX = sourceBox.minX + sourceBox.width / 2;
+        const srcCenterY = sourceBox.minY + sourceBox.height / 2;
+        dx = cursorCanvas.x - srcCenterX + cascade;
+        dy = cursorCanvas.y - srcCenterY + cascade;
+      } else {
+        pasteCountRef.current += 1;
+        dx = step * pasteCountRef.current;
+        dy = step * pasteCountRef.current;
+
+        if (sourceBox) {
+          const vpTopLeft = screenToCanvas(0, 0, viewport);
+          const vpBottomRight = screenToCanvas(
+            canvasDimensions.width,
+            canvasDimensions.height,
+            viewport
+          );
+          const isInView =
+            sourceBox.maxX >= vpTopLeft.x &&
+            sourceBox.minX <= vpBottomRight.x &&
+            sourceBox.maxY >= vpTopLeft.y &&
+            sourceBox.minY <= vpBottomRight.y;
+
+          if (!isInView) {
+            const vpCenterX = (vpTopLeft.x + vpBottomRight.x) / 2;
+            const vpCenterY = (vpTopLeft.y + vpBottomRight.y) / 2;
+            const srcCenterX = sourceBox.minX + sourceBox.width / 2;
+            const srcCenterY = sourceBox.minY + sourceBox.height / 2;
+            const cascadeOffset = (pasteCountRef.current - 1) * step;
+            dx = vpCenterX - srcCenterX + cascadeOffset;
+            dy = vpCenterY - srcCenterY + cascadeOffset;
+          }
         }
       }
 
@@ -1144,7 +1197,14 @@ export default function App() {
         if (imageFiles.length > 0) {
           pasteEventHandledAtRef.current = Date.now();
           e.preventDefault();
-          void addImageFiles(imageFiles);
+          const targetPoint = lastPointerScreenPosRef.current
+            ? screenToCanvas(
+                lastPointerScreenPosRef.current.x,
+                lastPointerScreenPosRef.current.y,
+                viewport
+              )
+            : undefined;
+          void addImageFiles(imageFiles, targetPoint);
           return;
         }
       }
@@ -1166,7 +1226,7 @@ export default function App() {
     };
     window.addEventListener('paste', handlePaste);
     return () => window.removeEventListener('paste', handlePaste);
-  }, [addImageFiles, pasteElements]);
+  }, [addImageFiles, pasteElements, viewport]);
 
   useEffect(() => {
     return () => {
@@ -2478,6 +2538,13 @@ export default function App() {
         return;
       }
 
+      // Toggle settings popup (Tab)
+      if (e.key === 'Tab' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        setIsPropertiesOpen((prev) => !prev);
+        return;
+      }
+
       // Deselect / Escape
       if (e.key === 'Escape') {
         if (cropState) {
@@ -2490,6 +2557,10 @@ export default function App() {
         }
         if (isShapeMenuOpen) {
           setIsShapeMenuOpen(false);
+          return;
+        }
+        if (isPropertiesOpen) {
+          setIsPropertiesOpen(false);
           return;
         }
         setSelectedIds(new Set());
@@ -2718,6 +2789,7 @@ export default function App() {
     currentTool,
     activeShape,
     isShapeMenuOpen,
+    isPropertiesOpen,
     highlightedShapeIndex,
     pushState,
     cropState,
@@ -2973,6 +3045,8 @@ export default function App() {
         onRotateCCW={handleRotateCCW}
         onResetRotation={handleResetRotation}
         currentRotation={selectionFrame ? selectionFrame.rotation : 0}
+        isOpen={isPropertiesOpen}
+        onOpenChange={setIsPropertiesOpen}
       />
 
       {/* 3. Main High-Performance Canvas */}

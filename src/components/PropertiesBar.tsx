@@ -65,6 +65,8 @@ interface PropertiesBarProps {
   onRotateCCW?: () => void;
   onResetRotation?: () => void;
   currentRotation?: number;
+  isOpen?: boolean;
+  onOpenChange?: (open: boolean) => void;
 }
 
 export const PropertiesBar: React.FC<PropertiesBarProps> = ({
@@ -93,8 +95,18 @@ export const PropertiesBar: React.FC<PropertiesBarProps> = ({
   onRotateCCW,
   onResetRotation,
   currentRotation = 0,
+  isOpen: controlledIsOpen,
+  onOpenChange,
 }) => {
-  const [isOpen, setIsOpen] = useState(false);
+  const [internalIsOpen, setInternalIsOpen] = useState(false);
+  const isOpen = controlledIsOpen !== undefined ? controlledIsOpen : internalIsOpen;
+  const setIsOpen = (next: boolean) => {
+    if (onOpenChange) {
+      onOpenChange(next);
+    } else {
+      setInternalIsOpen(next);
+    }
+  };
   const [isMobileScreen, setIsMobileScreen] = useState(
     typeof window !== 'undefined' ? window.innerWidth < 640 : false
   );
@@ -185,7 +197,7 @@ export const PropertiesBar: React.FC<PropertiesBarProps> = ({
     };
     document.addEventListener('pointerdown', handleDocumentClick);
     return () => document.removeEventListener('pointerdown', handleDocumentClick);
-  }, [isOpen]);
+  }, [isOpen, onOpenChange]);
 
   // Helper to get icon of current selected tool / brush
   const getToolIcon = () => {

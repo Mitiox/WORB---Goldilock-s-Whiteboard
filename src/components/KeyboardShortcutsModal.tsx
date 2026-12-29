@@ -42,6 +42,7 @@ export const KeyboardShortcutsModal: React.FC<KeyboardShortcutsModalProps> = ({
       { key: 'Ctrl + +/- / 0', desc: 'Zoom in, zoom out, reset to 100%' },
       { key: 'G', desc: 'Cycle grid (Dots / Lines / None)' },
       { key: 'Rotate Handle', desc: 'Drag top knob to rotate · Shift snaps 15°' },
+      { key: 'Tab', desc: 'Open / close settings popup (color, size, style)' },
       { key: 'Esc', desc: 'Deselect / Close menu / Cancel tool' },
     ]},
   ];

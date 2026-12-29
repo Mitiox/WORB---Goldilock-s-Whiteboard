@@ -6,7 +6,7 @@ import {
   ArrowDown,
 } from 'lucide-react';
 
-export const CURRENT_APP_VERSION = '1.2.0';
+export const CURRENT_APP_VERSION = '1.3.0';
 
 interface ReleaseUpdate {
   version: string;
@@ -166,8 +166,7 @@ export const WhatsNewModal: React.FC<WhatsNewModalProps> = ({
     },
     {
       version: '1.2.0',
-      date: 'Latest Release',
-      isLatest: true,
+      date: 'Group Controls & Mobile Precision',
       items: [
         {
           feature: 'Unified Group Rotation & Resizing',
@@ -180,6 +179,29 @@ export const WhatsNewModal: React.FC<WhatsNewModalProps> = ({
         {
           feature: 'Phone Touch Drawing Precision',
           description: 'Eliminated vertical Y-axis touch offset on mobile browsers so strokes draw directly underneath your finger.',
+        },
+      ],
+    },
+    {
+      version: '1.3.0',
+      date: 'Latest Release',
+      isLatest: true,
+      items: [
+        {
+          feature: 'Images with Crop & Split',
+          description: 'Add images via toolbar, drag & drop, or paste (up to 5 MB), with interactive Crop and Split (Vertical, Horizontal, 2×2 Grid) controls anchored right along the image border.',
+        },
+        {
+          feature: 'Copy, Cut & Paste at Cursor',
+          description: 'Use Ctrl+C, Ctrl+X, and Ctrl+V on any drawn strokes, shapes, notes, text, images, or groups—pasted items land right at your cursor while keeping styling and grouping intact.',
+        },
+        {
+          feature: 'Quick Settings Shortcut (Tab)',
+          description: 'Press Tab anytime to open or close the settings popup for color, size, style, and rotation (Esc closes it).',
+        },
+        {
+          feature: 'Line & Arrow Resize Fix',
+          description: 'Resizing arrows and lines now preserves their true angle without drifting, plus crisp 1:1 overlay alignment on high-DPI displays.',
         },
       ],
     },
